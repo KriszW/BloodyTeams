@@ -1,0 +1,281 @@
+name: Release Native Apps
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; defaults to v<VERSION>)"
+        required: false
+        type: string
+      draft:
+        description: "Create as a draft GitHub release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Package Linux x64 (.tar.gz + .deb)
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.plan.outputs.version }}
+      BLOOD_CPU: x86-64-v2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies and wgpu-native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld pkg-config unzip wayland-protocols \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+            libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev \
+            libfontconfig-dev libdbus-1-dev libvulkan-dev
+          mkdir -p "$RUNNER_TEMP/wgpu"
+          curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o "$RUNNER_TEMP/wgpu.zip"
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -r "$RUNNER_TEMP/wgpu/include/webgpu" /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.a" /usr/local/lib/
+          rm -rf "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/wgpu.zip"
+
+      - name: Install pinned Blood toolchain
+        run: |
+          bash scripts/install-toolchain.sh linux-x86_64
+          source scripts/toolchain.sh
+          echo "$PWD/.toolchain/$BLOOD_VERSION" >> "$GITHUB_PATH"
+
+      - name: Verify tests and build release binary
+        run: |
+          blood check
+          blood test
+          mkdir -p "$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64"
+          blood build -o "$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64/bloodyteams"
+          strip "$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64/bloodyteams" || true
+          "$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64/bloodyteams" --version
+          ! ldd "$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64/bloodyteams" | grep -q 'not found'
+
+      - name: Package .tar.gz and .deb
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          stage="$RUNNER_TEMP/stage/bloodyteams-$APP_VERSION-linux-x64"
+          cp LICENSE README.md "$stage/"
+          tar -C "$RUNNER_TEMP/stage" -czf "$RUNNER_TEMP/artifacts/bloodyteams-$APP_VERSION-linux-x64.tar.gz" "bloodyteams-$APP_VERSION-linux-x64"
+
+          deb_root="$RUNNER_TEMP/deb"
+          mkdir -p "$deb_root/DEBIAN" "$deb_root/usr/bin" "$deb_root/usr/share/applications" "$deb_root/usr/share/doc/bloodyteams"
+          install -m 0755 "$stage/bloodyteams" "$deb_root/usr/bin/bloodyteams"
+          install -m 0644 LICENSE "$deb_root/usr/share/doc/bloodyteams/LICENSE"
+          cat > "$deb_root/DEBIAN/control" <<EOF
+          Package: bloodyteams
+          Version: $APP_VERSION
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: KriszW
+          Description: BloodyTeams native Microsoft Teams client written in Blood
+           Red-black Discord-style native desktop client for Microsoft Teams with
+           Vim motions, hybrid fuzzy search, and cross-platform P2P file sharing.
+          EOF
+          cat > "$deb_root/usr/share/applications/bloodyteams.desktop" <<EOF
+          [Desktop Entry]
+          Name=BloodyTeams
+          Comment=Native Microsoft Teams client written in Blood
+          Exec=/usr/bin/bloodyteams
+          Terminal=false
+          Type=Application
+          Categories=Network;InstantMessaging;
+          EOF
+          dpkg-deb --build "$deb_root" "$RUNNER_TEMP/artifacts/bloodyteams-$APP_VERSION-linux-x64.deb"
+          dpkg-deb --info "$RUNNER_TEMP/artifacts/bloodyteams-$APP_VERSION-linux-x64.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: ${{ runner.temp }}/artifacts/*
+
+  build-macos:
+    name: Package macOS arm64 (.app.zip)
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.plan.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Metal toolchain is installed
+        run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install pinned Blood toolchain
+        run: |
+          bash scripts/install-toolchain.sh macos-arm64
+          source scripts/toolchain.sh
+          echo "$PWD/.toolchain/$BLOOD_VERSION" >> "$GITHUB_PATH"
+
+      - name: Verify tests and build macOS .app bundle
+        run: |
+          blood check
+          blood test
+          app="$RUNNER_TEMP/BloodyTeams.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$RUNNER_TEMP/artifacts"
+          blood build -o "$app/Contents/MacOS/bloodyteams"
+          "$app/Contents/MacOS/bloodyteams" --version
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>BloodyTeams</string>
+            <key>CFBundleDisplayName</key><string>BloodyTeams</string>
+            <key>CFBundleIdentifier</key><string>dev.kriszw.bloodyteams</string>
+            <key>CFBundleVersion</key><string>$APP_VERSION</string>
+            <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
+            <key>CFBundleExecutable</key><string>bloodyteams</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>15.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/artifacts/bloodyteams-$APP_VERSION-macos-arm64.app.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: ${{ runner.temp }}/artifacts/*
+
+  build-windows:
+    name: Package Windows x64 (.zip)
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.plan.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Configure Git LF line endings before checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Locate LLVM clang and lld-link
+        run: |
+          set -euo pipefail
+          llvm_bin=""
+          for dir in "/c/Program Files/LLVM/bin" "$(dirname "$(command -v clang.exe 2>/dev/null || echo /nonexistent)")"; do
+            if [ -x "$dir/clang.exe" ] && [ -x "$dir/lld-link.exe" ]; then
+              llvm_bin="$dir"
+              break
+            fi
+          done
+          if [ -z "$llvm_bin" ]; then
+            echo "::error::Could not find LLVM clang.exe and lld-link.exe."
+            exit 1
+          fi
+          tmp_u="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$tmp_u/blood-cache" "$tmp_u/blood-store"
+          printf '%s\n' "$(cygpath -w "$llvm_bin")" >> "$GITHUB_PATH"
+          {
+            printf 'BLOOD_CC=%s\n' "$(cygpath -w "$llvm_bin/clang.exe")"
+            printf 'BLOOD_CACHE_DIR=%s\n' "$(cygpath -w "$tmp_u/blood-cache")"
+            printf 'BLOOD_DB=%s\n' "$(cygpath -w "$tmp_u/blood-store")"
+          } >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood toolchain
+        run: |
+          bash scripts/install-toolchain.sh windows-x86_64
+          source scripts/toolchain.sh
+          printf '%s\n' "$(cygpath -w "$PWD/.toolchain/$BLOOD_VERSION/bin")" >> "$GITHUB_PATH"
+          printf 'BLOOD_STD_STORE=%s\n' "$(cygpath -w "$PWD/.toolchain/$BLOOD_VERSION/share/blood/std-store")" >> "$GITHUB_ENV"
+
+      - name: Verify tests and build native Windows x64 package
+        run: |
+          blood.exe check
+          blood.exe test
+          tmp_u="$(cygpath -u "$RUNNER_TEMP")"
+          stage="$tmp_u/stage/bloodyteams-$APP_VERSION-windows-x64"
+          mkdir -p "$stage" "$tmp_u/artifacts"
+          blood.exe build -o "$stage/bloodyteams.exe"
+          "$stage/bloodyteams.exe" --version
+          cp LICENSE README.md "$stage/"
+          (cd "$tmp_u/stage" && /c/Windows/System32/tar.exe -a -cf "$(cygpath -w "$tmp_u/artifacts/bloodyteams-$APP_VERSION-windows-x64.zip")" "bloodyteams-$APP_VERSION-windows-x64")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: ${{ runner.temp }}/artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [plan, build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+        run: |
+          draft_flag=""
+          if [ "$IS_DRAFT" = "true" ]; then draft_flag="--draft"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "BloodyTeams $TAG" \
+              --generate-notes \
+              $draft_flag
+          fi
