@@ -6,6 +6,7 @@ namespace bloodyteams.model
 pub struct ChatMember {
     pub id: str
     pub display_name: str
+    pub email: str = ""
 }
 
 /// One message in a chat.

@@ -1,0 +1,285 @@
+/// Calendar state: the week on screen, the open meeting, and the meeting being written.
+namespace bloodyteams.ui
+
+/// Meeting lengths offered in the form, in minutes.
+pub fn meeting_lengths() -> Vec<i64> { [15i64, 30i64, 45i64, 60i64, 90i64] }
+
+@derive(Eq, Show)
+pub struct CalendarState {
+    /// Monday of the week on screen, as a day since 1970.
+    pub week: i64 = 0i64
+    /// The current local minute, or 0 before the clock was read.
+    pub now: i64 = 0i64
+    pub meetings: Vec<bloodyteams.model.Meeting> = []
+    /// Week `meetings` belongs to, or -1 before the first load.
+    pub loaded_week: i64 = -1i64
+    /// Why the week couldn't be loaded, or empty.
+    pub error: str = ""
+    pub open_id: str = ""
+    /// The open meeting is asking whether to really cancel it.
+    pub confirm_cancel: bool = false
+    pub draft: bloodyteams.model.MeetingDraft = bloodyteams.model.MeetingDraft {}
+    /// Problem shown in the open dialog, or empty.
+    pub dialog_error: str = ""
+    /// Set when the grid should scroll to working hours.
+    pub to_morning: bool = false
+}
+
+@derive(Eq, Show)
+pub enum CalMsg {
+    Show
+    Shift { weeks: i64 }
+    Today
+    Retry
+    Open { id: str }
+    Join
+    Respond { response: bloodyteams.model.MeetingResponse }
+    AskCancel
+    KeepMeeting
+    ConfirmCancel
+    New
+    NewAt { day: i64, hour: i64 }
+    TitleChanged { text: str }
+    StepDay { by: i64 }
+    StartChanged { text: str }
+    SetLength { min: i64 }
+    PeopleChanged { text: str }
+    AddPerson { name: str, email: str }
+    AddTyped
+    RemovePerson { idx: u64 }
+    ToggleOnline
+    LocationChanged { text: str }
+    DetailsChanged { text: str }
+    Submit
+}
+
+pub fn cal_col_id() -> ui.Id { ui.key("root").child("workspace").child("cal-col") }
+pub fn cal_scroll_id() -> ui.Id { cal_col_id().child("cal-scroll") }
+pub fn meeting_form_id() -> ui.Id { ui.key("root").child("new-meeting-modal").child("new-meeting-panel").child("form") }
+
+/// The current minute on the user's own clock.
+pub fn local_now() -> i64 needs { std.sys.Clock } { to_local(bloodyteams.model.floor_div(std.time.wall_ns(), 60_000_000_000i64)) }
+
+priv fn offset_at(utc_min: i64) -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc_min * 60_000_000_000i64 }) ?? 0i64) / 60i64
+}
+
+pub fn to_local(utc_min: i64) -> i64 needs { std.sys.Clock } { utc_min + offset_at(utc_min) }
+
+/// Looking the offset up twice settles times near a daylight-saving change.
+pub fn to_utc(local_min: i64) -> i64 needs { std.sys.Clock } { local_min - offset_at(local_min - offset_at(local_min)) }
+
+pub fn AppState.today(s: AppState) -> i64 { bloodyteams.model.floor_div(s.calendar.now, bloodyteams.model.DAY_MIN) }
+
+pub fn AppState.open_meeting(s: AppState) -> Option<bloodyteams.model.Meeting> {
+    for m in s.calendar.meetings {
+        if m.id == s.calendar.open_id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// People matching what's typed in the invite field, who aren't invited yet.
+pub fn AppState.invite_matches(s: AppState) -> Vec<bloodyteams.model.UserProfile> {
+    let q = std.text.ascii_lower_str(s.calendar.draft.query.trim())
+    let out: Vec<bloodyteams.model.UserProfile> = []
+    if q.is_empty() { return out }
+    for u in s.users {
+        // Without an address there's nowhere to send the invitation
+        if u.mail.is_empty() || u.id == s.me.id || out.len() == 4u64 { continue }
+        let name = std.text.ascii_lower_str(u.display_name)
+        if !name.starts_with(q) && !name.contains(" $q") && !std.text.ascii_lower_str(u.mail).starts_with(q) { continue }
+        let invited = for p in s.calendar.draft.people {
+            if p.email == u.mail { break true }
+        } else { false }
+        if !invited { out.push(u.clone()) }
+    }
+    out
+}
+
+/// Loads the week on screen into state, in the user's own time zone.
+pub fn AppState.load_calendar(mut s: AppState) needs { http.Client, std.sys.Clock } {
+    let day = bloodyteams.model.DAY_MIN
+    let week = s.calendar.week
+    match try s.client.fetch_calendar(to_utc(week * day), to_utc((week + 7i64) * day)) {
+        .Ok(list) => {
+            let kept: Vec<bloodyteams.model.Meeting> = []
+            for m in move list {
+                if !m.all_day {
+                    m.start = to_local(m.start)
+                    m.end = to_local(m.end)
+                }
+                kept.push(move m)
+            }
+            s.calendar.meetings = move kept
+            s.calendar.loaded_week = week
+            s.calendar.error = ""
+        }
+        .Err(e) => {
+            // Another week's meetings under this week's dates would mislead
+            if s.calendar.loaded_week != week { s.calendar.meetings.clear() }
+            s.calendar.error = "Couldn't load your calendar. ${e.explain()}"
+        }
+    }
+}
+
+/// Sends the drafted meeting. The form stays open with a reason if it fails.
+pub fn AppState.send_meeting(mut s: AppState) needs { http.Client, std.sys.Clock } {
+    let .Ok(start) = s.calendar.draft.check() else { return }
+    match try s.client.create_meeting(s.calendar.draft, to_utc(start)) {
+        .Ok(_) => {
+            s.status_notice = if s.calendar.draft.people.is_empty() { "Meeting saved" } else { "Invitations sent" }
+            s.calendar.week = bloodyteams.model.monday_of(s.calendar.draft.day)
+            s.calendar.dialog_error = ""
+            s.calendar.draft = bloodyteams.model.MeetingDraft {}
+            s.modal = .None
+            s.load_calendar()
+        }
+        .Err(e) => s.calendar.dialog_error = "Couldn't create the meeting. ${e.explain()}"
+    }
+}
+
+pub fn AppState.send_response(mut s: AppState, id: str, response: bloodyteams.model.MeetingResponse) needs { http.Client, std.sys.Clock } {
+    match try s.client.respond_to_meeting(id, response) {
+        .Ok(_) => {
+            s.calendar.dialog_error = ""
+            s.load_calendar()
+        }
+        .Err(e) => s.calendar.dialog_error = "Couldn't send your answer. ${e.explain()}"
+    }
+}
+
+pub fn AppState.send_cancellation(mut s: AppState, id: str) needs { http.Client, std.sys.Clock } {
+    match try s.client.cancel_meeting(id) {
+        .Ok(_) => {
+            s.calendar.dialog_error = ""
+            s.modal = .None
+            s.status_notice = "Meeting cancelled"
+            s.load_calendar()
+        }
+        .Err(e) => s.calendar.dialog_error = "Couldn't cancel the meeting. ${e.explain()}"
+    }
+}
+
+priv fn go_to_week(mut s: AppState, monday: i64) {
+    s.calendar.week = monday
+    s.pending_effects.push(.LoadCalendar)
+}
+
+/// The next half hour, or 09:00 for a day that isn't today.
+priv fn start_draft(mut s: AppState, day: i64, start: str) {
+    s.calendar.draft = bloodyteams.model.MeetingDraft { day, start_text: start.clone() }
+    s.calendar.dialog_error = ""
+    s.popup = .None
+    s.modal = .NewMeeting
+}
+
+priv fn add_person(mut s: AppState, name: str, email: str) {
+    s.calendar.draft.query = ""
+    s.calendar.dialog_error = ""
+    for p in s.calendar.draft.people {
+        if p.email == email { return }
+    }
+    s.calendar.draft.people.push(bloodyteams.model.Attendee { name: name.clone(), email: email.clone() })
+}
+
+pub fn update_calendar(mut s: AppState, move msg: CalMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Show => {
+            s.view = .Calendar
+            s.popup = .None
+            s.drawer = .Closed
+            s.open_thread_post_id = ""
+            s.vim.enter_normal()
+            s.calendar.to_morning = true
+            if s.calendar.loaded_week < 0i64 { s.calendar.week = bloodyteams.model.monday_of(s.today()) }
+            s.pending_effects.push(.LoadCalendar)
+        }
+        .Shift { weeks } => {
+            let monday = s.calendar.week + weeks * 7i64
+            go_to_week(mut s, monday)
+        }
+        .Today => {
+            let monday = bloodyteams.model.monday_of(s.today())
+            s.calendar.to_morning = true
+            go_to_week(mut s, monday)
+        }
+        .Retry => s.pending_effects.push(.LoadCalendar)
+        .Open { id } => {
+            s.calendar.open_id = move id
+            s.calendar.confirm_cancel = false
+            s.calendar.dialog_error = ""
+            if s.open_meeting().is_some() { s.modal = .Meeting }
+        }
+        .Join => {
+            let .Some(m) = s.open_meeting() else { return }
+            if is_openable_url(m.join_url) {
+                s.pending_effects.push(.OpenLink { url: m.join_url })
+            } else {
+                s.calendar.dialog_error = "This meeting has no link that can be opened."
+            }
+        }
+        .Respond { response } => {
+            let .Some(m) = s.open_meeting() else { return }
+            if !m.is_organizer { s.pending_effects.push(.RespondMeeting { id: m.id, response }) }
+        }
+        .AskCancel => s.calendar.confirm_cancel = true
+        .KeepMeeting => s.calendar.confirm_cancel = false
+        .ConfirmCancel => {
+            let .Some(m) = s.open_meeting() else { return }
+            if m.is_organizer && s.calendar.confirm_cancel { s.pending_effects.push(.CancelMeeting { id: m.id }) }
+        }
+        .New => {
+            let today = s.today()
+            let shown = s.calendar.week
+            if today >= shown && today < shown + 7i64 {
+                let half = bloodyteams.model.floor_div(s.calendar.now, 30i64) * 30i64 + 30i64
+                start_draft(mut s, bloodyteams.model.floor_div(half, bloodyteams.model.DAY_MIN), bloodyteams.model.format_clock(half))
+            } else {
+                start_draft(mut s, shown, "09:00")
+            }
+            cmds.focus(meeting_form_id().child("title-field"))
+        }
+        .NewAt { day, hour } => {
+            start_draft(mut s, day, "${bloodyteams.model.pad2(hour)}:00")
+            cmds.focus(meeting_form_id().child("title-field"))
+        }
+        .TitleChanged { text } => s.calendar.draft.title = move text
+        .StepDay { by } => s.calendar.draft.day += by
+        .StartChanged { text } => s.calendar.draft.start_text = move text
+        .SetLength { min } => s.calendar.draft.length_min = min
+        .PeopleChanged { text } => s.calendar.draft.query = move text
+        .AddPerson { name, email } => {
+            add_person(mut s, name, email)
+            cmds.focus(meeting_form_id().child("people-field"))
+        }
+        .AddTyped => {
+            let typed = s.calendar.draft.query.trim().clone()
+            let matches = s.invite_matches()
+            if bloodyteams.model.is_email(typed) {
+                add_person(mut s, typed, typed)
+            } else if !matches.is_empty() {
+                add_person(mut s, matches[0].display_name, matches[0].mail)
+            } else if !typed.is_empty() {
+                s.calendar.dialog_error = "Nobody matches \"$typed\". Enter a full email address to invite someone else."
+            }
+        }
+        .RemovePerson { idx } => { let _ = try s.calendar.draft.people.remove(idx) }
+        .ToggleOnline => s.calendar.draft.online = !s.calendar.draft.online
+        .LocationChanged { text } => s.calendar.draft.location = move text
+        .DetailsChanged { text } => s.calendar.draft.details = move text
+        .Submit => {
+            // An address typed but not added yet still counts
+            if bloodyteams.model.is_email(s.calendar.draft.query.trim()) {
+                let typed = s.calendar.draft.query.trim().clone()
+                add_person(mut s, typed, typed)
+            }
+            match s.calendar.draft.check() {
+                .Ok(_) => {
+                    s.calendar.dialog_error = ""
+                    s.pending_effects.push(.CreateMeeting)
+                }
+                .Err(why) => s.calendar.dialog_error = why
+            }
+        }
+    }
+}

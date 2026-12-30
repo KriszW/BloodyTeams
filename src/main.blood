@@ -84,11 +84,12 @@ priv const CHAT_POLL_NS: u64 = 3_000_000_000u64
 
 /// Launches the native GPU desktop window wired to `TeamsClient`.
 priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
-    std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, http.Client
+    std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, http.Client
 } {
     let client = bloodyteams.api.TeamsClient.for_mock(base_url, token)
     let state = bloodyteams.ui.AppState.new(move client)
     state.start_sync()
+    state.calendar.now = bloodyteams.ui.local_now()
     let prefs_path = bloodyteams.settings.settings_path()
     if prefs_path is .Some(p) {
         state.apply_settings(bloodyteams.settings.load_settings(p))
@@ -123,7 +124,14 @@ priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
             state.flush_link_effects()
             scene.invalidate()
         } else if std.perf.now_ns() >= next_poll {
-            if state.poll_chats(polls % 5u64 == 0u64) { scene.invalidate() }
+            let with_lists = polls % 5u64 == 0u64
+            if state.poll_chats(with_lists) { scene.invalidate() }
+            let now = bloodyteams.ui.local_now()
+            if now != state.calendar.now {
+                state.calendar.now = now
+                if state.view == .Calendar { scene.invalidate() }
+            }
+            if with_lists && state.view == .Calendar { state.pending_effects.push(.LoadCalendar) }
             polls += 1u64
             next_poll = std.perf.now_ns() + CHAT_POLL_NS
         } else if state.is_syncing() && !active {

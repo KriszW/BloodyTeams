@@ -290,7 +290,7 @@ priv fn add_chats(mut db: MockTeamsDb, mut pick: Pick) {
         "Which room are we in?", "Have a great weekend!", "Could you double-check the totals?",
     ]
     let groups: Vec<str> = ["Leadership sync", "Berlin office lunch", "Migration war room", "Conference 2027", "On-call swap", "Budget owners", "Book club", "Design crit", "Warehouse go-live", "Hackathon team", "New hires 2027", "Office move", "Security champions", "Quarterly planning", "Running club", "Launch crew", "EMEA leads", "Release train"]
-    let me = bloodyteams.model.ChatMember { id: db.me.id.clone(), display_name: db.me.display_name.clone() }
+    let me = bloodyteams.model.ChatMember { id: db.me.id.clone(), display_name: db.me.display_name.clone(), email: db.me.mail.clone() }
     for i in 0..ENTERPRISE_CHATS {
         let group = i % 5u64 == 2u64
         let recency = i / 4u64
@@ -298,7 +298,7 @@ priv fn add_chats(mut db: MockTeamsDb, mut pick: Pick) {
         for j in 0..(if group { 3u64 + pick.next(6u64) } else { 1u64 }) {
             // A different person for every one-on-one chat
             let who = db.users[5u64 + (i + j * 9u64) % ENTERPRISE_STAFF]
-            members.push(bloodyteams.model.ChatMember { id: who.id.clone(), display_name: who.display_name.clone() })
+            members.push(bloodyteams.model.ChatMember { id: who.id.clone(), display_name: who.display_name.clone(), email: who.mail.clone() })
         }
         let messages: Vec<bloodyteams.model.ChatMessage> = []
         let count = 4u64 + pick.next(14u64)

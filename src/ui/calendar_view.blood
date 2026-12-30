@@ -1,0 +1,375 @@
+/// The calendar screen: a week grid, a meeting's details, and the form for a new one.
+namespace bloodyteams.ui
+
+priv const HOUR_H: f32 = 48.0
+priv const GUTTER_W: f32 = 52.0
+
+priv fn minutes_h(min: i64) -> f32 { min.to_f32() * HOUR_H / 60.0 }
+
+priv fn cal_button(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, move msg: CalMsg) {
+    text_button(s, mut v, key, label, .None, st.btn_outline, st.strong, .Cal { msg })
+}
+
+/// `14:00 – 14:30`, or the days of an all-day event.
+priv fn time_range(m: bloodyteams.model.Meeting) -> str {
+    if m.all_day { return "All day" }
+    "${bloodyteams.model.format_clock(m.start)} – ${bloodyteams.model.format_clock(m.end)}"
+}
+
+/// The sidebar: what's still to come in the week on screen.
+pub fn draw_agenda(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    v.text("agenda-title", "Coming up", st.small_strong)
+    v.scroll("agenda-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+        let day = -1i64
+        let shown: u64 = 0
+        for i in 0..s.calendar.meetings.len() {
+            let m = s.calendar.meetings[i]
+            if m.end <= s.calendar.now || m.cancelled || m.my_response == .Declined || shown == 12u64 { continue }
+            shown += 1
+            let this_day = bloodyteams.model.floor_div(m.start, bloodyteams.model.DAY_MIN)
+            if this_day != day {
+                day = this_day
+                let name = if day == s.today() { "Today" } else { bloodyteams.model.format_long_day(day) }
+                v.row("agenda-day-$i", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text("name", name, st.small) }
+            }
+            v.row("agenda-$i", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 10.0, align: .Center, style: st.list_row, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.Cal { msg: .Open { id: m.id.clone() } })
+                v.describe_label("${m.subject}, ${time_range(m)}")
+                let live = m.start <= s.calendar.now && !m.all_day
+                let bar = v.style(ui.Style { bg: .Some(if live { c.crimson } else { c.control_border }), radius: 1.5 })
+                v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 30.0 }, style: bar })
+                v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("name", bloodyteams.model.one_line(m.subject, 24u64), st.label)
+                    v.text("when", if live { "Now, until ${bloodyteams.model.format_clock(m.end)}" } else { time_range(m) }, st.small)
+                }
+            }
+        }
+        if shown == 0u64 && s.calendar.error.is_empty() { v.text_box("agenda-empty", "Nothing else this week.", .Fill, .Hug, st.muted) }
+    }
+}
+
+/// One meeting in the grid. Unanswered and maybe meetings are outlined, the rest are filled.
+priv fn draw_block(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>, i: u64, h: f32, w: f32) {
+    let m = s.calendar.meetings[i]
+    let sure = m.my_response == .Accepted || m.my_response == .Organizer || m.is_organizer
+    let off = m.cancelled || m.my_response == .Declined
+    let block = v.style(ui.Style {
+        bg: .Some(if sure && !off { c.raised_strong } else { c.feed })
+        hover_bg: .Some(c.raised)
+        border_w: 1.0
+        border: .Some(if off { c.line } else if sure { c.panel_border } else { c.control_border })
+        radius: 6.0
+        clip_children: true
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let bar = v.style(ui.Style { bg: .Some(if off { c.line } else { c.crimson }), radius: 1.5 })
+    v.row("meet-$i", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 6.0, style: block }) { mut v =>
+        v.on_click(.Cal { msg: .Open { id: m.id.clone() } })
+        let answer = if m.cancelled { "cancelled" } else { m.my_response.label() }
+        v.describe_label("${m.subject}, ${time_range(m)}, $answer")
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar })
+        v.col("about", ui.Box { w: .Fill, h: .Fill, gap: 1.0, justify: if h < 40.0 { .Center } else { .Start } }) { mut v =>
+            let fits = std.num.clamp<f32>((w - 26.0) / 7.6, 3.0, 60.0).to_u64()
+            let name = v.style(ui.Style { font: font(SMALL_PT, ui.FACE_SEMIBOLD), color: .Some(if off { c.text_muted } else { c.text }) })
+            // Where there's no room for an ellipsis, the first letters say more
+            let title = if fits < 6u64 { bloodyteams.model.one_line(m.subject, fits).replace("…", "") } else { bloodyteams.model.one_line(m.subject, fits) }
+            v.text("name", title, name)
+            if h >= 40.0 && !m.all_day {
+                let when = if off { answer } else { bloodyteams.model.format_clock(m.start) }
+                v.text("when", bloodyteams.model.one_line(when, std.num.max<u64>(fits, 5u64)), st.small)
+            }
+        }
+    }
+}
+
+priv fn draw_day(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>, day: i64, col_w: f32) {
+    let is_today = day == s.today()
+    let edge = v.style(ui.Style { bg: .Some(c.line) })
+    let cell = v.style(ui.Style { hover_bg: .Some(c.raised), radius: 4.0 })
+    v.stack("day-$day", ui.Box { w: .Fill, h: .Fixed { pt: HOUR_H * 24.0 } }) { mut v =>
+        v.col("hours", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for hour in 0..24u64 {
+                v.rect("line-$hour", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: edge })
+                v.row("free-$hour", ui.Box { w: .Fill, h: .Fixed { pt: HOUR_H - 1.0 }, style: cell }) { mut v =>
+                    v.on_click(.Cal { msg: .NewAt { day, hour: hour.to_i64() } })
+                    v.describe_label("New meeting, ${bloodyteams.model.format_long_day(day)} at ${bloodyteams.model.pad2(hour.to_i64())}:00")
+                }
+            }
+        }
+        v.row("edge-row", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge })
+        }
+        v.col("meetings", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 3.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            let at = 0i64
+            let groups = bloodyteams.model.day_lanes(s.calendar.meetings, day)
+            for g in 0..groups.len() {
+                let group = groups[g]
+                if group.start > at { v.spacer("gap-$g", .Fill, .Fixed { pt: minutes_h(group.start - at) }) }
+                at = group.end
+                let lane_w = (col_w - 7.0) / group.lanes.len().to_f32()
+                v.row("group-$g", ui.Box { w: .Fill, h: .Fixed { pt: minutes_h(group.end - group.start) }, gap: 2.0 }) { mut v =>
+                    for l in 0..group.lanes.len() {
+                        v.col("lane-$l", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            let lane_at = group.start
+                            for i in group.lanes[l] {
+                                let .Some((from, to)) = s.calendar.meetings[i].slot_on(day) else { continue }
+                                if from > lane_at { v.spacer("lane-gap-$i", .Fill, .Fixed { pt: minutes_h(from - lane_at) }) }
+                                lane_at = to
+                                draw_block(s, c, st, mut v, i, minutes_h(to - from) - 2.0, lane_w)
+                                v.spacer("below-$i", .Fill, .Fixed { pt: 2.0 })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_today {
+            v.col("now", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("until-now", .Fill, .Fixed { pt: minutes_h(s.calendar.now - day * bloodyteams.model.DAY_MIN) })
+                let mark = v.style(ui.Style { bg: .Some(c.crimson) })
+                v.rect("now-line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: mark })
+            }
+        }
+    }
+}
+
+pub fn draw_calendar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    let grid_w = v.width() - RAIL_W - SIDEBAR_W - GUTTER_W - 12.0
+    let col_w = grid_w / 7.0
+    let edge = v.style(ui.Style { bg: .Some(c.line) })
+    v.col("cal-col", ui.Box { w: .Fill, h: .Fill, style: st.feed }) { mut v =>
+        v.row("cal-header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            v.text("cal-title", bloodyteams.model.format_week(s.calendar.week), st.title)
+            v.describe_heading()
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            icon_button(s, mut v, "btn-prev-week", "Previous week", .Left, .Bright, 36.0, st.btn_icon, .Cal { msg: .Shift { weeks: -1i64 } })
+            cal_button(s, st, mut v, "btn-today", "Today", .Today)
+            icon_button(s, mut v, "btn-next-week", "Next week", .Right, .Bright, 36.0, st.btn_icon, .Cal { msg: .Shift { weeks: 1i64 } })
+            text_button(s, mut v, "btn-new-meeting", "New meeting", .Some(.AddMeeting), st.btn_primary, st.btn_primary_text, .Cal { msg: .New })
+        }
+        if !s.error_banner.is_empty() { draw_error_banner(s, st, mut v) }
+        if !s.calendar.error.is_empty() {
+            v.row("cal-error", ui.Box { w: .Fill, h: .Hug, min_h: 52.0, gap: 12.0, align: .Center, style: st.banner }) { mut v =>
+                draw_icon(s, mut v, "icon", .Warning, .Red)
+                v.text_box("text", s.calendar.error, .Fill, .Hug, st.banner_text)
+                v.describe_live_polite()
+                cal_button(s, st, mut v, "btn-retry-calendar", "Try again", .Retry)
+            }
+        }
+        v.row("day-names", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets { left: GUTTER_W, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            for d in 0..7u64 {
+                let day = s.calendar.week + d.to_i64()
+                let (_, _, date) = bloodyteams.model.civil_of(day)
+                v.row("name-$d", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text("weekday", bloodyteams.model.weekday_name(day)[0..3], st.small)
+                    v.text("date", "$date", if day == s.today() { st.link } else { st.strong })
+                }
+            }
+        }
+        // All-day events sit above the hours
+        let has_all_day = for m in s.calendar.meetings {
+            if m.all_day { break true }
+        } else { false }
+        if has_all_day {
+            v.row("all-day", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: GUTTER_W, top: 0.0, right: 12.0, bottom: 6.0 } }) { mut v =>
+                for d in 0..7u64 {
+                    let from = (s.calendar.week + d.to_i64()) * bloodyteams.model.DAY_MIN
+                    v.col("all-day-$d", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 3.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                        for i in 0..s.calendar.meetings.len() {
+                            let m = s.calendar.meetings[i]
+                            if m.all_day && m.start < from + bloodyteams.model.DAY_MIN && m.end > from { draw_block(s, c, st, mut v, i, 26.0, col_w) }
+                        }
+                    }
+                }
+            }
+        }
+        v.rect("header-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+        v.scroll("cal-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("grid", ui.Box { w: .Fill, h: .Fixed { pt: HOUR_H * 24.0 }, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                v.col("gutter", ui.Box { w: .Fixed { pt: GUTTER_W }, h: .Fill }) { mut v =>
+                    for hour in 0..24u64 {
+                        v.row("hour-$hour", ui.Box { w: .Fill, h: .Fixed { pt: HOUR_H }, justify: .End, pad: ui.Insets { left: 0.0, top: 2.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                            v.text("t", "${bloodyteams.model.pad2(hour.to_i64())}:00", st.small)
+                        }
+                    }
+                }
+                for d in 0..7u64 { draw_day(s, c, st, mut v, s.calendar.week + d.to_i64(), col_w) }
+            }
+        }
+        draw_bottom_bar(s, c, st, mut v)
+    }
+}
+
+priv fn draw_dialog_error(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    if s.calendar.dialog_error.is_empty() { return }
+    v.row("dialog-error", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st.banner }) { mut v =>
+        draw_icon(s, mut v, "icon", .Warning, .Red)
+        v.text_box("text", s.calendar.dialog_error, .Fill, .Hug, st.banner_text)
+        v.describe_live_polite()
+    }
+}
+
+/// Icon and text on one line, for a meeting's facts.
+priv fn draw_fact(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, icon: Icon, text: str) {
+    if text.trim().is_empty() { return }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        draw_icon(s, mut v, "icon", icon, .Muted)
+        v.text_box("text", text, .Fill, .Hug, st.body)
+    }
+}
+
+pub fn draw_meeting(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    v.col("meeting-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("meeting-panel", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, max_h: 640.0, gap: 12.0, style: st.panel, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.describe_dialog()
+            let .Some(m) = s.open_meeting() else {
+                dialog_head(s, st, mut v, "meeting-head", "Meeting", "btn-close-meeting")
+                v.text("gone", "This meeting isn't on your calendar any more.", st.muted)
+                return
+            }
+            dialog_head(s, st, mut v, "meeting-head", bloodyteams.model.one_line(m.subject, 46u64), "btn-close-meeting")
+            let day = bloodyteams.model.floor_div(m.start, bloodyteams.model.DAY_MIN)
+            draw_fact(s, st, mut v, "when", .Clock, "${bloodyteams.model.format_long_day(day)}, ${time_range(m)}")
+            draw_fact(s, st, mut v, "where", .Place, m.location)
+            draw_fact(s, st, mut v, "who", .Person, if m.is_organizer { "You organize this meeting" } else { "Organized by ${m.organizer}" })
+            if m.cancelled { v.text("cancelled", "This meeting was cancelled.", st.small_red) }
+            if !m.body_text.trim().is_empty() { v.text_box("notes", m.body_text, .Fill, .Hug, st.body) }
+
+            if !m.attendees.is_empty() {
+                v.text("people-title", "${m.attendees.len()} invited", st.small_strong)
+                v.scroll("people", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min<f32>(m.attendees.len().to_f32() * 36.0, 180.0) } }) { mut v =>
+                    for i in 0..m.attendees.len() {
+                        let a = m.attendees[i]
+                        v.row("person-$i", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center }) { mut v =>
+                            draw_avatar(mut v, "avatar", a.email, a.name, 26.0)
+                            v.text("name", a.name, st.body)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            v.text("answer", a.response.label(), if a.response == .Accepted { st.small_green } else { st.small })
+                        }
+                    }
+                }
+            }
+            draw_dialog_error(s, st, mut v)
+            if s.calendar.confirm_cancel {
+                v.text_box("cancel-question", "Cancel this meeting? Everyone invited is told.", .Fill, .Hug, st.strong)
+                v.row("cancel-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                    cal_button(s, st, mut v, "btn-keep-meeting", "Keep meeting", .KeepMeeting)
+                    text_button(s, mut v, "btn-confirm-cancel", "Cancel meeting", .None, st.btn_primary, st.btn_primary_text, .Cal { msg: .ConfirmCancel })
+                }
+                return
+            }
+            if m.cancelled { return }
+            v.row("meeting-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if m.is_organizer {
+                    cal_button(s, st, mut v, "btn-cancel-meeting", "Cancel meeting", .AskCancel)
+                } else {
+                    v.row("answers", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st.segmented }) { mut v =>
+                        v.describe_label("Your answer")
+                        choice_button(st, mut v, "answer-yes", "Accept", m.my_response == .Accepted, .Cal { msg: .Respond { response: .Accepted } })
+                        choice_button(st, mut v, "answer-maybe", "Maybe", m.my_response == .Tentative, .Cal { msg: .Respond { response: .Tentative } })
+                        choice_button(st, mut v, "answer-no", "Decline", m.my_response == .Declined, .Cal { msg: .Respond { response: .Declined } })
+                    }
+                }
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if !m.join_url.is_empty() {
+                    text_button(s, mut v, "btn-join", "Join", .Some(.Video), st.btn_primary, st.btn_primary_text, .Cal { msg: .Join })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_new_meeting(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    let d = s.calendar.draft
+    let field = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.field }
+    let matches = s.invite_matches()
+    let chip_rows = (d.people.len() + 2u64) / 3u64
+    // Scrolls on a window too short for everything, so the buttons stay in reach
+    let form_h = 356.0 + chip_rows.to_f32() * 38.0 + matches.len().to_f32() * 44.0
+    let room = v.height() - (if s.calendar.dialog_error.is_empty() { 170.0 } else { 240.0 })
+    v.col("new-meeting-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("new-meeting-panel", ui.Box { w: .Fixed { pt: 600.0 }, h: .Hug, gap: 12.0, style: st.panel, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.describe_dialog()
+            dialog_head(s, st, mut v, "new-meeting-head", "New meeting", "btn-close-new-meeting")
+            v.scroll("form", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max<f32>(std.num.min<f32>(form_h, room), 120.0) }, gap: 8.0 }) { mut v =>
+                v.text("title-label", "Title", st.label)
+                v.field("title-field", "What is it about?", d.title, field) { move t => Msg.Cal { msg: .TitleChanged { text: move t } } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .Cal { msg: .Submit })
+
+                v.row("when", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .End }) { mut v =>
+                    v.col("date", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("date-label", "Date", st.label)
+                        v.row("date-row", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 4.0, align: .Center }) { mut v =>
+                            icon_button(s, mut v, "btn-day-before", "One day earlier", .Left, .Bright, 36.0, st.btn_icon, .Cal { msg: .StepDay { by: -1i64 } })
+                            v.text("day", bloodyteams.model.format_long_day(d.day), st.strong)
+                            icon_button(s, mut v, "btn-day-after", "One day later", .Right, .Bright, 36.0, st.btn_icon, .Cal { msg: .StepDay { by: 1i64 } })
+                        }
+                    }
+                    v.col("start", ui.Box { w: .Fixed { pt: 110.0 }, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("start-label", "Starts at", st.label)
+                        v.field("start-field", "14:30", d.start_text, field) { move t => Msg.Cal { msg: .StartChanged { text: move t } } }
+                    }
+                }
+                v.row("length", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("length-label", "Length", st.label)
+                    v.row("choices", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st.segmented }) { mut v =>
+                        for min in meeting_lengths() {
+                            choice_button(st, mut v, "len-$min", "$min min", d.length_min == min, .Cal { msg: .SetLength { min } })
+                        }
+                    }
+                }
+
+                v.text("people-label", "Invite people", st.label)
+                if !d.people.is_empty() {
+                    // Three to a row
+                    for r in 0..chip_rows {
+                        v.row("chips-$r", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            for i in r * 3u64..std.num.min<u64>(r * 3u64 + 3u64, d.people.len()) {
+                                v.row("chip-$i", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, style: st.pill }) { mut v =>
+                                    v.on_click(.Cal { msg: .RemovePerson { idx: i } })
+                                    v.describe_label("Remove ${d.people[i].name}")
+                                    v.text("name", bloodyteams.model.one_line(d.people[i].name, 20u64), st.pill_text)
+                                    draw_icon(s, mut v, "x", .Close, .Muted, 14.0)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.field("people-field", "Name or email address", d.query, field) { move t => Msg.Cal { msg: .PeopleChanged { text: move t } } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Cal { msg: .AddTyped })
+                for i in 0..matches.len() {
+                    v.row("match-$i", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center, style: st.list_row }) { mut v =>
+                        v.on_click(.Cal { msg: .AddPerson { name: matches[i].display_name.clone(), email: matches[i].mail.clone() } })
+                        v.describe_label("Invite ${matches[i].display_name}")
+                        draw_avatar(mut v, "avatar", matches[i].mail, matches[i].display_name, 26.0)
+                        v.text("name", matches[i].display_name, st.body)
+                        v.text("mail", matches[i].mail, st.small)
+                    }
+                }
+
+                v.row("online", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                    v.text("online-label", "Teams meeting with a join link", st.label)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    draw_switch(mut v, "online-switch", "Teams meeting", d.online, .Cal { msg: .ToggleOnline })
+                }
+                v.row("extras", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.col("place", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("place-label", "Location (optional)", st.label)
+                        v.field("place-field", "Room or address", d.location, field) { move t => Msg.Cal { msg: .LocationChanged { text: move t } } }
+                    }
+                    v.col("details", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("details-label", "Details (optional)", st.label)
+                        v.field("details-field", "Agenda or notes", d.details, field) { move t => Msg.Cal { msg: .DetailsChanged { text: move t } } }
+                    }
+                }
+            }
+            draw_dialog_error(s, st, mut v)
+            v.row("new-meeting-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { mut v =>
+                text_button(s, mut v, "btn-discard-meeting", "Discard", .None, st.btn_outline, st.strong, .CloseModal)
+                text_button(s, mut v, "btn-save-meeting", if d.people.is_empty() { "Save meeting" } else { "Send invites" }, .None, st.btn_primary, st.btn_primary_text, .Cal { msg: .Submit })
+            }
+        }
+    }
+}

@@ -1,0 +1,197 @@
+/// Calendar calls on Microsoft Graph: read a range, create a meeting, answer or cancel one.
+namespace bloodyteams.api
+
+@derive(std.Json)
+pub struct GraphDateTimeDto {
+    @std.Json(rename: "dateTime") pub date_time: str = ""
+    @std.Json(rename: "timeZone") pub time_zone: str = "UTC"
+}
+
+@derive(std.Json)
+pub struct GraphEmailDto {
+    pub name: Option<str> = .None
+    pub address: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GraphRecipientDto {
+    @std.Json(rename: "emailAddress") pub email: Option<GraphEmailDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphResponseStatusDto {
+    pub response: str = "none"
+}
+
+@derive(std.Json)
+pub struct GraphAttendeeDto {
+    @std.Json(rename: "type") pub kind: str = "required"
+    @std.Json(rename: "emailAddress") pub email: Option<GraphEmailDto> = .None
+    @std.Json(omit_empty: true) pub status: Option<GraphResponseStatusDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphLocationDto {
+    @std.Json(rename: "displayName") pub display_name: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GraphOnlineMeetingDto {
+    @std.Json(rename: "joinUrl") pub join_url: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GraphEventDto {
+    pub id: str
+    pub subject: Option<str> = .None
+    pub start: Option<GraphDateTimeDto> = .None
+    pub end: Option<GraphDateTimeDto> = .None
+    @std.Json(rename: "isAllDay") pub is_all_day: bool = false
+    @std.Json(rename: "isCancelled") pub is_cancelled: bool = false
+    @std.Json(rename: "isOrganizer") pub is_organizer: bool = false
+    pub organizer: Option<GraphRecipientDto> = .None
+    @std.Json(rename: "responseStatus") pub response_status: Option<GraphResponseStatusDto> = .None
+    pub location: Option<GraphLocationDto> = .None
+    @std.Json(rename: "onlineMeeting") pub online_meeting: Option<GraphOnlineMeetingDto> = .None
+    pub body: Option<GraphBodyDto> = .None
+    pub attendees: Vec<GraphAttendeeDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphEventsListDto {
+    pub value: Vec<GraphEventDto> = []
+}
+
+@derive(std.Json)
+pub struct CreateEventPayload {
+    pub subject: str
+    pub body: GraphBodyDto
+    pub start: GraphDateTimeDto
+    pub end: GraphDateTimeDto
+    pub location: GraphLocationDto
+    pub attendees: Vec<GraphAttendeeDto>
+    @std.Json(rename: "isOnlineMeeting") pub is_online: bool = false
+    @std.Json(rename: "onlineMeetingProvider", omit_empty: true) pub provider: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct EventResponsePayload {
+    @std.Json(rename: "sendResponse") pub send_response: bool = true
+}
+
+@derive(std.Json)
+pub struct CancelEventPayload {
+    pub comment: str = ""
+}
+
+/// `GET /v1.0/me/calendarView`, with the range in UTC minutes.
+pub fn ServiceEndpoints.calendar_view_url(ep: ServiceEndpoints, from: i64, to: i64) -> str {
+    let a = bloodyteams.model.format_civil_minute(from)
+    let b = bloodyteams.model.format_civil_minute(to)
+    let fields = "id,subject,start,end,isAllDay,isCancelled,isOrganizer,organizer,responseStatus,location,onlineMeeting,body,attendees"
+    "${ep.graph_base}/v1.0/me/calendarView?startDateTime=${a}Z&endDateTime=${b}Z&$$top=250&$$orderby=start/dateTime&$$select=$fields"
+}
+
+/// `POST /v1.0/me/events`
+pub fn ServiceEndpoints.events_url(ep: ServiceEndpoints) -> str { "${ep.graph_base}/v1.0/me/events" }
+
+/// `POST /v1.0/me/events/{id}/{action}`
+pub fn ServiceEndpoints.event_action_url(ep: ServiceEndpoints, id: str, action: str) -> str {
+    "${ep.events_url()}/${encode_path_segment(id)}/$action"
+}
+
+priv fn convert_event(dto: GraphEventDto) -> Option<bloodyteams.model.Meeting> {
+    let .Some(from) = dto.start else { return .None }
+    let .Some(to) = dto.end else { return .None }
+    let .Some(start) = bloodyteams.model.parse_civil_minute(from.date_time) else { return .None }
+    let .Some(end) = bloodyteams.model.parse_civil_minute(to.date_time) else { return .None }
+    let attendees: Vec<bloodyteams.model.Attendee> = []
+    for a in dto.attendees {
+        let .Some(e) = a.email else { continue }
+        let address = e.address.clone() ?? ""
+        let name = e.name.clone() ?? ""
+        attendees.push(bloodyteams.model.Attendee {
+            name: if name.is_empty() { address.clone() } else { move name }
+            email: move address
+            response: match a.status {
+                .Some(st) => bloodyteams.model.MeetingResponse.parse(st.response)
+                .None => .None
+            }
+        })
+    }
+    let subject = dto.subject.clone() ?? ""
+    let m = bloodyteams.model.Meeting {
+        id: dto.id.clone()
+        subject: if subject.trim().is_empty() { "(No title)" } else { move subject }
+        start
+        end: std.num.max<i64>(end, start)
+        all_day: dto.is_all_day
+        cancelled: dto.is_cancelled
+        is_organizer: dto.is_organizer
+        attendees: move attendees
+    }
+    if dto.organizer is .Some(o) && o.email is .Some(e) { m.organizer = e.name.clone() ?? "" }
+    if dto.response_status is .Some(st) { m.my_response = bloodyteams.model.MeetingResponse.parse(st.response) }
+    if dto.location is .Some(l) { m.location = l.display_name.clone() ?? "" }
+    if dto.online_meeting is .Some(o) { m.join_url = o.join_url.clone() ?? "" }
+    if dto.body is .Some(b) { m.body_text = bloodyteams.model.html_to_plain(b.content) }
+    .Some(m)
+}
+
+/// Meetings overlapping a range of UTC minutes, with UTC times. All-day events keep their dates.
+pub fn TeamsClient.fetch_calendar(c: TeamsClient, from: i64, to: i64) -> Vec<bloodyteams.model.Meeting> needs { http.Client } fails { ApiError } {
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.calendar_view_url(from, to)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphEventsListDto>() catch { _ => fail ApiError.Decode { detail: "invalid calendar json" } }
+    let out: Vec<bloodyteams.model.Meeting> = []
+    for e in dto.value {
+        if convert_event(e) is .Some(m) { out.push(move m) }
+    }
+    out
+}
+
+/// Creates a meeting starting at UTC minute `start` and invites everyone in the draft.
+pub fn TeamsClient.create_meeting(c: TeamsClient, d: bloodyteams.model.MeetingDraft, start: i64) needs { http.Client } fails { ApiError } {
+    if d.title.trim().is_empty() || d.length_min <= 0i64 { fail ApiError.Validation { detail: "a meeting needs a title and a length" } }
+    let attendees: Vec<GraphAttendeeDto> = []
+    for p in d.people {
+        if !bloodyteams.model.is_email(p.email) { fail ApiError.Validation { detail: "invalid email address" } }
+        attendees.push(GraphAttendeeDto { email: .Some(GraphEmailDto { name: .Some(p.name.clone()), address: .Some(p.email.clone()) }) })
+    }
+    let payload = CreateEventPayload {
+        subject: d.title.trim().clone()
+        body: GraphBodyDto { content_type: "html", content: bloodyteams.model.markdown_to_teams_html(d.details) }
+        start: GraphDateTimeDto { date_time: bloodyteams.model.format_civil_minute(start) }
+        end: GraphDateTimeDto { date_time: bloodyteams.model.format_civil_minute(start + d.length_min) }
+        location: GraphLocationDto { display_name: .Some(d.location.trim().clone()) }
+        attendees: move attendees
+        is_online: d.online
+        provider: if d.online { .Some("teamsForBusiness") } else { .None }
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.events_url()).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}
+
+/// Answers an invitation and tells the organizer.
+pub fn TeamsClient.respond_to_meeting(c: TeamsClient, id: str, response: bloodyteams.model.MeetingResponse) needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(id) { fail ApiError.Validation { detail: "invalid event id" } }
+    let action = match response {
+        .Accepted => "accept"
+        .Tentative => "tentativelyAccept"
+        .Declined => "decline"
+        .None | .Organizer => fail ApiError.Validation { detail: "not an answer" }
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.event_action_url(id, action)).with_json(EventResponsePayload {}))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}
+
+/// Cancels a meeting the user organizes and tells everyone invited.
+pub fn TeamsClient.cancel_meeting(c: TeamsClient, id: str) needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(id) { fail ApiError.Validation { detail: "invalid event id" } }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.event_action_url(id, "cancel")).with_json(CancelEventPayload {}))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}

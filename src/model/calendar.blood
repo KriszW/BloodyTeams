@@ -1,0 +1,293 @@
+/// Meetings, and the date arithmetic the calendar needs. Times are whole minutes since 1970, in
+/// whichever zone the caller is working in.
+namespace bloodyteams.model
+
+pub const DAY_MIN: i64 = 1440i64
+
+@derive(Copy, Eq, Show)
+pub enum MeetingResponse {
+    None
+    Organizer
+    Accepted
+    Tentative
+    Declined
+}
+
+pub fn MeetingResponse.parse(s: str) -> MeetingResponse {
+    match s {
+        "organizer" => .Organizer
+        "accepted" => .Accepted
+        "tentativelyAccepted" => .Tentative
+        "declined" => .Declined
+        _ => .None
+    }
+}
+
+pub fn MeetingResponse.label(r: MeetingResponse) -> str {
+    match r {
+        .None => "Not answered"
+        .Organizer => "Organizer"
+        .Accepted => "Accepted"
+        .Tentative => "Maybe"
+        .Declined => "Declined"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Attendee {
+    pub name: str
+    pub email: str
+    pub response: MeetingResponse = MeetingResponse.None
+}
+
+/// A calendar event.
+@derive(Eq, Show)
+pub struct Meeting {
+    pub id: str
+    pub subject: str
+    pub start: i64
+    pub end: i64
+    pub all_day: bool = false
+    pub cancelled: bool = false
+    pub is_organizer: bool = false
+    pub organizer: str = ""
+    pub my_response: MeetingResponse = MeetingResponse.None
+    pub location: str = ""
+    pub join_url: str = ""
+    pub body_text: str = ""
+    pub attendees: Vec<Attendee> = []
+}
+
+/// A meeting being written.
+@derive(Eq, Show)
+pub struct MeetingDraft {
+    pub title: str = ""
+    /// Day since 1970, on the user's own calendar.
+    pub day: i64 = 0i64
+    /// Start time as typed.
+    pub start_text: str = "09:00"
+    pub length_min: i64 = 30i64
+    pub people: Vec<Attendee> = []
+    pub query: str = ""
+    pub online: bool = true
+    pub location: str = ""
+    pub details: str = ""
+}
+
+/// Rounds towards the past, unlike `/`.
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0i64 && (a < 0i64) != (b < 0i64) { q - 1i64 } else { q }
+}
+
+/// (year, month, day) of a day number.
+pub fn civil_of(day: i64) -> (i64, i64, i64) {
+    let z = day + 719468i64
+    let era = floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = yoe + era * 400i64
+    (if m <= 2i64 { y + 1i64 } else { y }, m, d)
+}
+
+/// Day number of a date.
+pub fn day_of_civil(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { year - 1i64 } else { year }
+    let era = floor_div(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    era * 146097i64 + yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy - 719468i64
+}
+
+/// 0 for Monday to 6 for Sunday.
+pub fn weekday_of(day: i64) -> i64 {
+    let r = (day + 3i64) % 7i64
+    if r < 0i64 { r + 7i64 } else { r }
+}
+
+pub fn monday_of(day: i64) -> i64 { day - weekday_of(day) }
+
+pub fn weekday_name(day: i64) -> str {
+    match weekday_of(day) {
+        0i64 => "Monday"
+        1i64 => "Tuesday"
+        2i64 => "Wednesday"
+        3i64 => "Thursday"
+        4i64 => "Friday"
+        5i64 => "Saturday"
+        _ => "Sunday"
+    }
+}
+
+pub fn month_name(m: i64) -> str {
+    let names: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    if m < 1i64 || m > 12i64 { "" } else { names[(m - 1i64).to_u64()].clone() }
+}
+
+/// `Wednesday 30 December`
+pub fn format_long_day(day: i64) -> str {
+    let (_, m, d) = civil_of(day)
+    "${weekday_name(day)} $d ${month_name(m)}"
+}
+
+/// `28 December 2026 – 3 January 2027`, leaving out what both ends share.
+pub fn format_week(monday: i64) -> str {
+    let (y1, m1, d1) = civil_of(monday)
+    let (y2, m2, d2) = civil_of(monday + 6i64)
+    if y1 != y2 { return "$d1 ${month_name(m1)} $y1 – $d2 ${month_name(m2)} $y2" }
+    if m1 != m2 { return "$d1 ${month_name(m1)} – $d2 ${month_name(m2)} $y2" }
+    "$d1 – $d2 ${month_name(m2)} $y2"
+}
+
+pub fn pad2(n: i64) -> str { if n < 10i64 { "0$n" } else { "$n" } }
+
+/// `HH:MM` of a minute count.
+pub fn format_clock(min: i64) -> str {
+    let m = min - floor_div(min, DAY_MIN) * DAY_MIN
+    "${pad2(m / 60i64)}:${pad2(m % 60i64)}"
+}
+
+/// `2026-12-30T09:15:00`, with no zone.
+pub fn format_civil_minute(min: i64) -> str {
+    let (y, m, d) = civil_of(floor_div(min, DAY_MIN))
+    "$y-${pad2(m)}-${pad2(d)}T${format_clock(min)}:00"
+}
+
+priv fn digits(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let n = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10i64 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// A whole number of minutes, or 0 when `s` isn't one.
+pub fn parse_length(s: str) -> i64 { digits(s) ?? 0i64 }
+
+/// Minutes since 1970 of `2026-12-30T09:15...`. Anything after the minutes is ignored.
+pub fn parse_civil_minute(s: str) -> Option<i64> {
+    if s.len() < 16 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' { return .None }
+    let .Some(y) = digits(s[0..4]) else { return .None }
+    let .Some(mo) = digits(s[5..7]) else { return .None }
+    let .Some(d) = digits(s[8..10]) else { return .None }
+    let .Some(h) = digits(s[11..13]) else { return .None }
+    let .Some(mi) = digits(s[14..16]) else { return .None }
+    if mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64 || h > 23i64 || mi > 59i64 { return .None }
+    .Some(day_of_civil(y, mo, d) * DAY_MIN + h * 60i64 + mi)
+}
+
+/// Minutes after midnight of a typed time, such as `14:30`, `1430`, `9` or `2:30 pm`.
+pub fn parse_clock(text: str) -> Option<i64> {
+    let t = std.text.ascii_lower_str(text.replace(" ", ""))
+    let half = 0i64
+    if t.ends_with("pm") { half = 2i64 } else if t.ends_with("am") { half = 1i64 }
+    if half > 0i64 { t = t[0..t.len() - 2].clone() }
+    let h_text = t.clone()
+    let m_text = "0"
+    let parts = t.split(":")
+    if parts.len() == 2 {
+        if parts[1].len() != 2 { return .None }
+        h_text = parts[0].clone()
+        m_text = parts[1].clone()
+    } else if parts.len() == 1 && t.len() >= 3 && t.len() <= 4 {
+        h_text = t[0..t.len() - 2].clone()
+        m_text = t[t.len() - 2..t.len()].clone()
+    }
+    let .Some(h) = digits(h_text) else { return .None }
+    let .Some(m) = digits(m_text) else { return .None }
+    if m > 59i64 { return .None }
+    if half > 0i64 {
+        if h < 1i64 || h > 12i64 { return .None }
+        h = h % 12i64 + (if half == 2i64 { 12i64 } else { 0i64 })
+    }
+    if h > 23i64 { return .None }
+    .Some(h * 60i64 + m)
+}
+
+/// Whether `s` looks like one email address and nothing more.
+pub fn is_email(s: str) -> bool {
+    let parts = s.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || s.len() > 254 { return false }
+    let host = parts[1]
+    if !host.contains(".") || host.starts_with(".") || host.ends_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127u8 || b == '"' || b == '<' || b == '>' || b == ',' || b == ';' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Checks a draft, returning its start as local minutes or what to fix.
+pub fn MeetingDraft.check(d: MeetingDraft) -> Result<i64, str> {
+    if d.title.trim().is_empty() { return .Err("Give the meeting a title.") }
+    let .Some(at) = parse_clock(d.start_text) else { return .Err("Enter a start time, such as 14:30.") }
+    if !d.query.trim().is_empty() { return .Err("Choose \"${d.query.trim()}\" from the list, or enter a full email address.") }
+    .Ok(d.day * DAY_MIN + at)
+}
+
+/// Meetings that touch each other in time, split into side-by-side lanes.
+@derive(Eq, Show)
+pub struct LaneGroup {
+    pub start: i64
+    pub end: i64
+    /// Indexes into the meeting list, one list per lane.
+    pub lanes: Vec<Vec<u64>>
+}
+
+/// Shortest height a meeting is drawn at.
+pub const MIN_SLOT: i64 = 30i64
+
+/// The part of a meeting that falls on `day`, as minutes after midnight, or `.None`.
+pub fn Meeting.slot_on(m: Meeting, day: i64) -> Option<(i64, i64)> {
+    if m.all_day { return .None }
+    let from = std.num.max<i64>(m.start - day * DAY_MIN, 0i64)
+    let to = std.num.min<i64>(m.end - day * DAY_MIN, DAY_MIN)
+    if from >= DAY_MIN || to < 0i64 || (to <= from && m.start < day * DAY_MIN) { return .None }
+    let start = std.num.min<i64>(from, DAY_MIN - MIN_SLOT)
+    .Some((start, std.num.max<i64>(to, start + MIN_SLOT)))
+}
+
+/// Lays out a day so that overlapping meetings sit next to each other.
+pub fn day_lanes(meetings: Vec<Meeting>, day: i64) -> Vec<LaneGroup> {
+    // Indexes on this day, by start time
+    let order: Vec<u64> = []
+    for i in 0..meetings.len() {
+        let .Some(slot) = meetings[i].slot_on(day) else { continue }
+        order.push(i)
+        let k = order.len() - 1
+        while k > 0 && (meetings[order[k - 1]].slot_on(day) ?? slot).0 > slot.0 {
+            order.swap(k - 1, k)
+            k -= 1
+        }
+    }
+    let out: Vec<LaneGroup> = []
+    for i in order {
+        let .Some((from, to)) = meetings[i].slot_on(day) else { continue }
+        if out.is_empty() || from >= out[out.len() - 1].end {
+            out.push(LaneGroup { start: from, end: to, lanes: [[i]] })
+            continue
+        }
+        let g = out.len() - 1
+        if to > out[g].end { out[g].end = to }
+        let placed = false
+        for l in 0..out[g].lanes.len() {
+            let last = out[g].lanes[l][out[g].lanes[l].len() - 1]
+            let .Some((_, busy_to)) = meetings[last].slot_on(day) else { continue }
+            if busy_to <= from {
+                out[g].lanes[l].push(i)
+                placed = true
+                break
+            }
+        }
+        if !placed { out[g].lanes.push([i]) }
+    }
+    out
+}

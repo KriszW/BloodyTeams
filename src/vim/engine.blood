@@ -78,6 +78,7 @@ pub enum VimCommand {
     Search { query: str }
     SetStatus { status: bloodyteams.model.PresenceStatus }
     OpenChat { query: str }
+    OpenCalendar
     ToggleHelp
     Refresh
     Quit
@@ -227,6 +228,7 @@ pub fn parse_command(raw: str) -> VimCommand {
                 .SetStatus { status: st }
             }
         }
+        "cal" | "calendar" => .OpenCalendar
         "dm" | "chat" | "msg" => .OpenChat { query: move arg }
         "help" | "h" | "?" => .ToggleHelp
         "sync" | "refresh" | "r" => .Refresh
@@ -477,6 +479,7 @@ pub fn shortcut_catalog() -> Vec<ShortcutDoc> {
         ShortcutDoc { keys: "+ / L", category: "Posts", description: "Like the selected post" },
         ShortcutDoc { keys: "yy / v", category: "Posts", description: "Copy the post's text, or select" },
         ShortcutDoc { keys: "/ or Ctrl+K", category: "Search", description: "Search everything" },
+        ShortcutDoc { keys: ":cal", category: "Command", description: "Open your calendar" },
         ShortcutDoc { keys: ":dm name", category: "Command", description: "Open your direct messages with someone" },
         ShortcutDoc { keys: ":team / :ch / :status", category: "Command", description: "Go to a team or channel, or set your status" },
         ShortcutDoc { keys: "Esc / ?", category: "General", description: "Back to Normal mode, or show this list" },

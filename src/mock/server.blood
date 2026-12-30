@@ -30,6 +30,9 @@ pub struct MockTeamsDb {
     /// Minutes passed since the workspace's "now", one per new chat message.
     pub minutes: u64 = 0u64
     pub list_polls: u64 = 0u64
+    /// Events the client created, on top of the weekly ones.
+    pub events: Vec<bloodyteams.api.GraphEventDto> = []
+    pub event_marks: Vec<EventMark> = []
 }
 
 /// Builds a rich, deterministic synthetic workspace with 3 Teams (Servers), 6 Channels (Sub-teams),
@@ -319,10 +322,10 @@ priv fn msg(id: str, sender_id: str, sender_name: str, at: str, text: str) -> bl
 
 /// Two one-on-one chats and a group chat. Maya's is unread.
 priv fn seeded_chats() -> Vec<bloodyteams.model.Chat> {
-    let alex = bloodyteams.model.ChatMember { id: "u-alex", display_name: "Alex Vance" }
-    let maya = bloodyteams.model.ChatMember { id: "u-maya", display_name: "Maya Lin" }
-    let liam = bloodyteams.model.ChatMember { id: "u-liam", display_name: "Liam Cho" }
-    let sora = bloodyteams.model.ChatMember { id: "u-sora", display_name: "Sora Patel" }
+    let alex = bloodyteams.model.ChatMember { id: "u-alex", display_name: "Alex Vance", email: "alex@crimsonlabs.dev" }
+    let maya = bloodyteams.model.ChatMember { id: "u-maya", display_name: "Maya Lin", email: "maya@crimsonlabs.dev" }
+    let liam = bloodyteams.model.ChatMember { id: "u-liam", display_name: "Liam Cho", email: "liam@crimsonlabs.dev" }
+    let sora = bloodyteams.model.ChatMember { id: "u-sora", display_name: "Sora Patel", email: "sora@crimsonlabs.dev" }
 
     let review = msg("1800000000202", "u-maya", "Maya Lin", "2026-12-30T12:44:00Z", "Looks great 🎉 Can you send me the release notes when they're ready?")
     review.reactions = [bloodyteams.model.Reaction { key: "heart", count: 1u64, reacted_by_me: true, users: ["u-alex"] }]
@@ -392,7 +395,7 @@ priv fn chat_message_to_dto(m: bloodyteams.model.ChatMessage) -> bloodyteams.api
 priv fn chat_to_dto(c: bloodyteams.model.Chat) -> bloodyteams.api.GraphChatDto {
     let members: Vec<bloodyteams.api.GraphChatMemberDto> = []
     for m in c.members {
-        members.push(bloodyteams.api.GraphChatMemberDto { user_id: .Some(m.id.clone()), display_name: .Some(m.display_name.clone()) })
+        members.push(bloodyteams.api.GraphChatMemberDto { user_id: .Some(m.id.clone()), display_name: .Some(m.display_name.clone()), email: .Some(m.email.clone()) })
     }
     let last: Option<bloodyteams.api.GraphChatPreviewDto> = if c.messages.is_empty() { .None } else {
         let m = c.messages[c.messages.len() - 1]
@@ -524,6 +527,9 @@ priv const ROUTE_CHATS_LIST: u32 = 15u32
 priv const ROUTE_CHATS_CREATE: u32 = 16u32
 priv const ROUTE_CHAT_MESSAGES: u32 = 17u32
 priv const ROUTE_CHAT_SEND: u32 = 18u32
+priv const ROUTE_CALENDAR: u32 = 19u32
+priv const ROUTE_EVENT_CREATE: u32 = 20u32
+priv const ROUTE_EVENT_ACTION: u32 = 21u32
 
 /// `http.App` layer backed by a shared mutex-protected `MockTeamsDb`.
 pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.App {
@@ -546,6 +552,9 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
         b.add(.Post, "/v1.0/chats", ROUTE_CHATS_CREATE)?
         b.add(.Get, "/v1.0/chats/{chatId}/messages", ROUTE_CHAT_MESSAGES)?
         b.add(.Post, "/v1.0/chats/{chatId}/messages", ROUTE_CHAT_SEND)?
+        b.add(.Get, "/v1.0/me/calendarView", ROUTE_CALENDAR)?
+        b.add(.Post, "/v1.0/me/events", ROUTE_EVENT_CREATE)?
+        b.add(.Post, "/v1.0/me/events/{eventId}/{action}", ROUTE_EVENT_ACTION)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -872,7 +881,7 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
                     for m in payload.members {
                         let uid = bound_user_id(m.user_bind) ?? ""
                         for u in state.users {
-                            if u.id == uid { members.push(bloodyteams.model.ChatMember { id: u.id.clone(), display_name: u.display_name.clone() }) }
+                            if u.id == uid { members.push(bloodyteams.model.ChatMember { id: u.id.clone(), display_name: u.display_name.clone(), email: u.mail.clone() }) }
                         }
                     }
                     if payload.chat_type != "oneOnOne" || members.len() != 2 || members[0].id == members[1].id {
@@ -927,6 +936,27 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
                         return http.Response.json(201u16, dto)
                     }
                     http.Response.error_json(404u16, "not_found", "chat not found")
+                }
+                19u32 => {
+                    let query = std.text.from_utf8_slice(req.query()) ?? ""
+                    let from = bloodyteams.model.parse_civil_minute(query_value(query, "startDateTime"))
+                    let to = bloodyteams.model.parse_civil_minute(query_value(query, "endDateTime"))
+                    let .Some(a) = from else { return http.Response.error_json(400u16, "bad_request", "startDateTime is required") }
+                    let .Some(b) = to else { return http.Response.error_json(400u16, "bad_request", "endDateTime is required") }
+                    http.Response.json(200u16, bloodyteams.api.GraphEventsListDto { value: state.events_between(a, b) })
+                }
+                20u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.CreateEventPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid event payload")
+                    }
+                    match state.create_event(payload) {
+                        .Some(e) => http.Response.json(201u16, e)
+                        .None => http.Response.error_json(400u16, "bad_request", "invalid event times")
+                    }
+                }
+                21u32 => {
+                    if state.mark_event(p0, p1) { http.Response.empty(202u16) } else { http.Response.error_json(404u16, "not_found", "event not found") }
                 }
                 _ => http.Response.error_json(404u16, "not_found", "unknown route")
             }

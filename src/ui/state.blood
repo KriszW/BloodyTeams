@@ -28,6 +28,7 @@ pub enum SyncStep {
 pub enum MainView {
     Teams
     Chats
+    Calendar
 }
 
 /// Which modal overlay is currently open above the main workspace.
@@ -38,6 +39,8 @@ pub enum ActiveModal {
     Help
     Settings
     ConfirmDelete
+    Meeting
+    NewMeeting
 }
 
 /// Which small popup is open. At most one at a time.
@@ -61,7 +64,7 @@ pub fn channel_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("s
 pub fn post_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("feed-col").child("post-scroll") }
 pub fn chat_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("chat-col").child("msg-scroll") }
 pub fn search_input_id() -> ui.Id { ui.key("root").child("search-modal").child("search-panel").child("search-head").child("search-input") }
-pub fn vim_command_id(view: MainView) -> ui.Id { ui.key("root").child("workspace").child(if view == .Chats { "chat-col" } else { "feed-col" }).child("vim-bar").child("vim-cmd-field") }
+pub fn vim_command_id(view: MainView) -> ui.Id { ui.key("root").child("workspace").child(match view { .Chats => "chat-col", .Calendar => "cal-col", .Teams => "feed-col" }).child("vim-bar").child("vim-cmd-field") }
 pub fn keep_post_id() -> ui.Id { ui.key("root").child("delete-modal").child("delete-panel").child("delete-actions").child("btn-keep-post") }
 priv fn composer_id() -> ui.Id { ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card") }
 
@@ -77,6 +80,11 @@ pub enum BackendEffect {
     ToggleReaction { channel_id: str, post_id: str, key: str, add: bool }
     SetPresence { status: bloodyteams.model.PresenceStatus }
     RefreshWorkspace
+    LoadCalendar
+    /// Sends `calendar.draft` as it is when the effect runs.
+    CreateMeeting
+    RespondMeeting { id: str, response: bloodyteams.model.MeetingResponse }
+    CancelMeeting { id: str }
     LoadChats
     LoadChat { chat_id: str }
     SendChatMessage { chat_id: str, body: str }
@@ -96,6 +104,7 @@ pub enum Msg {
     OpenThread { idx: u64 }
     CloseDrawer
 
+    Cal { msg: CalMsg }
     ShowChats
     ReloadChats
     SelectChat { idx: u64 }
@@ -166,6 +175,7 @@ pub struct AppState {
     pub chats: Vec<bloodyteams.model.Chat> = []
     pub selected_chat: u64 = 0u64
     pub chat_draft: str = ""
+    pub calendar: CalendarState = CalendarState {}
     /// Why the chat list couldn't be loaded, or empty.
     pub chats_error: str = ""
     /// Set when the open chat should jump to its newest message.
@@ -528,7 +538,7 @@ pub fn AppState.start_sync(mut s: AppState) needs { http.Client } {
     for ci in 0..s.chats.len() {
         for mi in 0..s.chats[ci].members.len() {
             let m = s.chats[ci].members[mi].clone()
-            note_user(mut s, m.id, m.display_name)
+            note_user(mut s, m.id, m.display_name, m.email)
         }
     }
     refresh_presence(mut s)
@@ -541,12 +551,14 @@ pub fn AppState.start_sync(mut s: AppState) needs { http.Client } {
 }
 
 /// Adds someone to the list of known people.
-priv fn note_user(mut s: AppState, id: str, name: str) {
+priv fn note_user(mut s: AppState, id: str, name: str, mail: str) {
     if id.is_empty() { return }
-    for u in s.users {
-        if u.id == id { return }
+    for i in 0..s.users.len() {
+        if s.users[i].id != id { continue }
+        if s.users[i].mail.is_empty() { s.users[i].mail = mail.clone() }
+        return
     }
-    s.users.push(bloodyteams.model.UserProfile { id: id.clone(), display_name: name.clone(), presence: .Offline })
+    s.users.push(bloodyteams.model.UserProfile { id: id.clone(), display_name: name.clone(), mail: mail.clone(), presence: .Offline })
 }
 
 priv fn refresh_presence(mut s: AppState) needs { http.Client } {
@@ -569,7 +581,7 @@ priv fn sync_posts(mut s: AppState, team_id: str, channel_id: str) needs { http.
     }
     match try s.client.fetch_posts(team_id, channel_id, 50u64) {
         .Ok(ps) => {
-            for p in ps { note_user(mut s, p.sender_id, p.sender_name) }
+            for p in ps { note_user(mut s, p.sender_id, p.sender_name, "") }
             for p in move ps { s.all_posts.push(move p) }
         }
         .Err(e) => stop_sync_if_limited(mut s, e)
@@ -707,12 +719,12 @@ priv fn note_last_message(mut c: bloodyteams.model.Chat, m: bloodyteams.model.Ch
 
 /// Whether this effect talks to Teams, so a success clears an earlier connection error.
 priv fn BackendEffect.is_network(e: BackendEffect) -> bool {
-    !(e is .P2pSendDemo { .. } | .LoadChats | .SaveSettings | .OpenLink { .. })
+    !(e is .P2pSendDemo { .. } | .LoadChats | .LoadCalendar | .CreateMeeting | .RespondMeeting { .. } | .CancelMeeting { .. } | .SaveSettings | .OpenLink { .. })
 }
 
 /// Executes all pending HTTP API effects against `s.client` and reconciles UI state cleanly.
 /// Preserves user drafts on HTTP errors and surfaces a crimson error banner.
-pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
+pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client, std.sys.Clock } {
     if s.pending_effects.is_empty() { return }
     let queue = std.mem.take(mut s.pending_effects)
     let remaining: Vec<BackendEffect> = []
@@ -853,6 +865,10 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                 s.bootstrap_sync()
                 changed_search = false
             }
+            .LoadCalendar => s.load_calendar()
+            .CreateMeeting => s.send_meeting()
+            .RespondMeeting { id, response } => s.send_response(id, response)
+            .CancelMeeting { id } => s.send_cancellation(id)
             .LoadChats => {
                 match try s.client.fetch_chats() {
                     .Ok(cs) => {
@@ -1202,6 +1218,7 @@ priv fn apply_vim_command(mut s: AppState, move cmd: bloodyteams.vim.VimCommand,
         .SetStatus { status } => {
             s.pending_effects.push(.SetPresence { status })
         }
+        .OpenCalendar => update_calendar(mut s, .Show, mut cmds)
         .OpenChat { query } => {
             if query.is_empty() {
                 select_chat_idx(mut s, s.selected_chat)
@@ -1262,6 +1279,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
             s.view = .Chats
             select_chat_idx(mut s, s.selected_chat)
         }
+        .Cal { msg } => update_calendar(mut s, move msg, mut cmds)
         .ReloadChats => s.pending_effects.push(.LoadChats)
         .SelectChat { idx } => select_chat_idx(mut s, idx)
         .ChatDraftChanged { text } => {
@@ -1515,6 +1533,14 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
 
         .VimKey { ch, ctrl, cmd } => {
             let action = s.vim.handle_char(ch, ctrl, cmd)
+            // The calendar has no list to move through, but commands, search and the rail still work
+            if s.view == .Calendar && (action is .MoveSelection { .. } | .NextChannel | .PrevChannel | .NextUnread | .PrevUnread | .OpenSelected | .FocusComposer | .StartReply | .StartNewPost | .ToggleLike | .YankSelected | .JumpTop | .JumpBottom | .JumpToIndex { .. } | .HalfPageDown | .HalfPageUp) {
+                if action is .StartNewPost { return update_state(mut s, .Cal { msg: .New }, move cmds) }
+                if action is .NextChannel { return update_state(mut s, .Cal { msg: .Shift { weeks: 1i64 } }, move cmds) }
+                if action is .PrevChannel { return update_state(mut s, .Cal { msg: .Shift { weeks: -1i64 } }, move cmds) }
+                s.vim.enter_normal()
+                return move cmds
+            }
             // With chats open, the same motions move between chats and write to them
             if s.view == .Chats {
                 match action {
@@ -1728,6 +1754,14 @@ pub fn settle_scroll(mut scene: ui.Scene<Msg>, mut s: AppState) {
     if s.modal != .None { return }
     if scene.rect_of(rail_scroll_id().child("team-row-0")) is .Some(first) { s.rail_top = first.y }
     let now = Selection { team: s.selected_team, channel: s.selected_channel, post: s.selected_post }
+    if s.view == .Calendar && s.calendar.to_morning {
+        if scene.rect_of(cal_scroll_id()) is .Some(at) {
+            s.calendar.to_morning = false
+            // Working hours, whatever was scrolled to before
+            let dy = 8.0 * 48.0 - 12.0 - scene.scroll_of(cal_scroll_id())
+            scene.input_with(mut s, ui.Input.Wheel { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5, dy }, draw_app, update_state)
+        }
+    }
     if s.view == .Teams && now != s.revealed {
         let was = s.revealed
         s.revealed = now

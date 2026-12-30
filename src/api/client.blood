@@ -205,6 +205,7 @@ pub struct ForceAvailabilityPayload {
 pub struct GraphChatMemberDto {
     @std.Json(rename: "userId") pub user_id: Option<str> = .None
     @std.Json(rename: "displayName") pub display_name: Option<str> = .None
+    pub email: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -287,7 +288,7 @@ priv fn sender_of(from: Option<GraphFromDto>) -> (str, str) {
 priv fn convert_chat(dto: GraphChatDto) -> bloodyteams.model.Chat {
     let members: Vec<bloodyteams.model.ChatMember> = []
     for m in dto.members {
-        members.push(bloodyteams.model.ChatMember { id: m.user_id.clone() ?? "", display_name: m.display_name.clone() ?? "" })
+        members.push(bloodyteams.model.ChatMember { id: m.user_id.clone() ?? "", display_name: m.display_name.clone() ?? "", email: m.email.clone() ?? "" })
     }
     let chat = bloodyteams.model.Chat {
         id: dto.id.clone()
@@ -483,7 +484,7 @@ pub fn TeamsClient.for_mock(base_url: str, token: str) -> TeamsClient {
     }
 }
 
-priv fn TeamsClient.auth_headers(c: TeamsClient, move req: http.ClientRequest) -> http.ClientRequest fails { ApiError } {
+pub fn TeamsClient.auth_headers(c: TeamsClient, move req: http.ClientRequest) -> http.ClientRequest fails { ApiError } {
     if c.bearer_token.trim().is_empty() {
         fail ApiError.Unauthorized
     }

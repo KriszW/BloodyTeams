@@ -28,7 +28,7 @@ priv fn UiDriver.step(mut d: UiDriver) {
 }
 
 /// Flushes queued live HTTP API and P2P TCP effects, invalidates the scene, and re-renders.
-priv fn UiDriver.flush_and_step(mut d: UiDriver) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+priv fn UiDriver.flush_and_step(mut d: UiDriver) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if !d.state.pending_effects.is_empty() {
         d.state.flush_api_effects()
         d.state.flush_p2p_effects()
@@ -39,7 +39,7 @@ priv fn UiDriver.flush_and_step(mut d: UiDriver) needs { http.Client, std.sys.Ne
 
 /// Looks up the real laid-out bounding box of `id`, verifies it is visible and non-zero,
 /// moves the pointer to its center, clicks (`Down` + `Up`), flushes live effects, and re-steps.
-priv fn UiDriver.click(mut d: UiDriver, id: ui.Id) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+priv fn UiDriver.click(mut d: UiDriver, id: ui.Id) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let .Some(r) = d.scene.rect_of(id) else {
         assert false
         return
@@ -54,19 +54,19 @@ priv fn UiDriver.click(mut d: UiDriver, id: ui.Id) needs { http.Client, std.sys.
 }
 
 /// Clicks a text input widget at its real laid-out coordinates, commits text, and flushes/steps.
-priv fn UiDriver.click_and_type(mut d: UiDriver, id: ui.Id, text: str) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+priv fn UiDriver.click_and_type(mut d: UiDriver, id: ui.Id, text: str) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     d.click(id)
     d.scene.input_with(mut d.state, ui.Input.Commit { text: text.clone() }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
     d.flush_and_step()
 }
 
 /// Dispatches a keyboard input event into the real scene and flushes/steps.
-priv fn UiDriver.press_key(mut d: UiDriver, key: ui.KeyIn, mods: ui.Mods) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+priv fn UiDriver.press_key(mut d: UiDriver, key: ui.KeyIn, mods: ui.Mods) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     d.scene.input_with(mut d.state, ui.Input.Key { key, mods }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
     d.flush_and_step()
 }
 
-priv fn UiDriver.press_char(mut d: UiDriver, ch: u32) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+priv fn UiDriver.press_char(mut d: UiDriver, ch: u32) needs { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     d.press_key(ui.KeyIn.Char { ch }, ui.Mods {})
 }
 
@@ -818,6 +818,116 @@ test "e2e: a large company opens on its first channel, loads the rest in the bac
                     std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceStatus { status: 429u16 } })
                     d.state.sync_step()
                     assert !d.state.is_syncing() && d.state.error_banner.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "e2e: calendar loads, creates and cancels a meeting, answers an invitation, and survives failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    let state = bloodyteams.ui.AppState.new(move client)
+                    state.bootstrap_sync()
+                    let d = UiDriver.new(move state)
+
+                    d.state.calendar.now = bloodyteams.ui.local_now()
+                    d.click(id_rail("rail-calendar"))
+                    assert d.state.view == .Calendar && d.state.calendar.error.is_empty()
+                    assert mock_logged(db, "GET /v1.0/me/calendarView")
+                    assert d.state.calendar.meetings.len() >= 17u64
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+                    // The grid opens on working hours
+                    bloodyteams.ui.settle_scroll(mut d.scene, mut d.state)
+                    d.step()
+                    assert d.scene.scroll_of(bloodyteams.ui.cal_scroll_id()) > 300.0
+
+                    // Next week holds only what repeats, so anything new there is ours
+                    d.click(bloodyteams.ui.cal_col_id().child("cal-header").child("btn-next-week"))
+                    let before = d.state.calendar.meetings.len()
+                    d.click(bloodyteams.ui.cal_col_id().child("cal-header").child("btn-new-meeting"))
+                    assert d.state.modal == .NewMeeting
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+                    let form = bloodyteams.ui.meeting_form_id()
+                    d.click_and_type(form.child("title-field"), "Launch plan")
+                    d.click(form.child("length").child("choices").child("len-45"))
+                    d.click_and_type(form.child("people-field"), "maya")
+                    d.click(form.child("match-0"))
+                    d.click_and_type(form.child("extras").child("place").child("place-field"), "Room Ada")
+                    assert d.state.calendar.draft.people.len() == 1u64
+
+                    // Teams is down: the form stays open with everything in it
+                    let actions = ui.key("root").child("new-meeting-modal").child("new-meeting-panel").child("new-meeting-actions")
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceStatus { status: 500u16 } })
+                    d.click(actions.child("btn-save-meeting"))
+                    assert d.state.modal == .NewMeeting && d.state.calendar.dialog_error.contains("500")
+                    assert d.state.calendar.draft.title == "Launch plan"
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .None })
+                    d.click(actions.child("btn-save-meeting"))
+                    assert d.state.modal == .None && d.state.calendar.meetings.len() == before + 1u64
+
+                    // It comes back at the same local time, with its link and guest
+                    let made = for m in d.state.calendar.meetings {
+                        if m.subject == "Launch plan" { break m.clone() }
+                    } else { assert false; return }
+                    assert made.start == d.state.calendar.week * 1440i64 + 540i64 && made.end - made.start == 45i64
+                    assert made.is_organizer && made.location == "Room Ada" && bloodyteams.ui.is_openable_url(made.join_url)
+                    assert made.attendees.len() == 1u64 && made.attendees[0].email == "maya@crimsonlabs.dev"
+
+                    // Cancel it, after confirming
+                    let _ = bloodyteams.ui.update_state(mut d.state, .Cal { msg: .Open { id: made.id.clone() } }, ui.Cmds.new<bloodyteams.ui.Msg>())
+                    d.scene.invalidate()
+                    d.step()
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+                    let panel = ui.key("root").child("meeting-modal").child("meeting-panel")
+                    d.click(panel.child("meeting-actions").child("btn-cancel-meeting"))
+                    assert d.state.calendar.meetings.len() == before + 1u64
+                    d.click(panel.child("cancel-actions").child("btn-confirm-cancel"))
+                    assert d.state.modal == .None && d.state.calendar.meetings.len() == before
+
+                    // Answer an invitation
+                    let invite = for m in d.state.calendar.meetings {
+                        if m.my_response == .None { break m.id.clone() }
+                    } else { assert false; return }
+                    let _ = bloodyteams.ui.update_state(mut d.state, .Cal { msg: .Open { id: invite.clone() } }, ui.Cmds.new<bloodyteams.ui.Msg>())
+                    d.scene.invalidate()
+                    d.step()
+                    d.click(panel.child("meeting-actions").child("answers").child("answer-yes"))
+                    assert mock_logged(db, "/accept")
+                    assert d.state.open_meeting() is .Some(m) && m.my_response == .Accepted
+                    d.press_key(ui.KeyIn.Escape, ui.Mods {})
+
+                    // A week that fails to load shows no meetings from another week, and can be retried
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceMalformedJson })
+                    d.click(bloodyteams.ui.cal_col_id().child("cal-header").child("btn-next-week"))
+                    assert !d.state.calendar.error.is_empty() && d.state.calendar.meetings.is_empty()
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .None })
+                    d.click(bloodyteams.ui.cal_col_id().child("cal-error").child("btn-retry-calendar"))
+                    assert d.state.calendar.error.is_empty() && !d.state.calendar.meetings.is_empty()
                 }
             }
         }

@@ -4,8 +4,8 @@
 ///   plus dialogs: Search, Settings, Shortcuts, Delete confirmation.
 namespace bloodyteams.ui
 
-priv const RAIL_W: f32 = 68.0
-priv const SIDEBAR_W: f32 = 248.0
+pub const RAIL_W: f32 = 68.0
+pub const SIDEBAR_W: f32 = 248.0
 priv const DRAWER_W: f32 = 372.0
 /// Longest comfortable line for post text.
 priv const TEAM_H: f32 = 44.0
@@ -65,12 +65,12 @@ priv fn shortcut_label(keys: str) -> str {
 
 // --- Small building blocks ---
 
-priv fn draw_icon(s: AppState, mut v: ui.View<Msg>, key: str, icon: Icon, tint: Tint, size: f32 = 20.0) {
+pub fn draw_icon(s: AppState, mut v: ui.View<Msg>, key: str, icon: Icon, tint: Tint, size: f32 = 20.0) {
     v.image(key, ui.Size { w: size, h: size }, s.art.icon(icon, tint))
 }
 
 /// Square button showing only an icon. `label` is its accessible name.
-priv fn icon_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, tint: Tint, size: f32, style: ui.StyleId, move msg: Msg) {
+pub fn icon_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, tint: Tint, size: f32, style: ui.StyleId, move msg: Msg) {
     v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
@@ -79,7 +79,7 @@ priv fn icon_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon
 }
 
 /// Button with an optional leading icon and a text label.
-priv fn text_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Option<Icon>, style: ui.StyleId, text: ui.StyleId, move msg: Msg, h: f32 = 36.0) {
+pub fn text_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Option<Icon>, style: ui.StyleId, text: ui.StyleId, move msg: Msg, h: f32 = 36.0) {
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center, style }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
@@ -89,7 +89,7 @@ priv fn text_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon
 }
 
 /// One option in a single-choice group.
-priv fn choice_button(st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+pub fn choice_button(st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
     let style = if active { st.choice_active } else { st.choice }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
         v.on_click(move msg)
@@ -99,7 +99,7 @@ priv fn choice_button(st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, a
     }
 }
 
-priv fn draw_avatar(mut v: ui.View<Msg>, key: str, user_id: str, name: str, size: f32) {
+pub fn draw_avatar(mut v: ui.View<Msg>, key: str, user_id: str, name: str, size: f32) {
     let (bg, fg) = avatar_colors(user_id)
     ui.kit.avatar_initials(mut v, key, bloodyteams.model.compute_initials(name), size, bg, fg, .Circle)
 }
@@ -241,6 +241,7 @@ priv fn draw_rail(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Ms
             }
             v.text("label", "Chat", st.small_center)
         }
+        rail_tool(s, st, mut v, "rail-calendar", "Calendar", .Calendar, s.view == .Calendar, .Cal { msg: .Show })
         v.rect("rail-line", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 1.0 }, style: st.line })
         v.scroll("teams-scroll", ui.Box { w: .Fill, h: .Fill, gap: TEAM_GAP }) { mut v =>
             for i in 0..s.teams.len() { draw_team(s, c, st, i, mut v) }
@@ -301,6 +302,11 @@ priv fn draw_sidebar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View
                 v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                 icon_button(s, mut v, "btn-new-chat", "New chat", .NewChat, .Bright, 36.0, st.btn_icon, .NewChat)
             }
+        } else if s.view == .Calendar {
+            v.row("chats-header", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text("calendar-title", "Calendar", st.title)
+                v.describe_heading()
+            }
         } else {
             v.col("team-header", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 6.0, bottom: 0.0 } }) { mut v =>
                 v.text("team-name", name, st.title)
@@ -320,6 +326,8 @@ priv fn draw_sidebar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View
 
         if s.view == .Chats {
             draw_chat_list(s, c, st, mut v)
+        } else if s.view == .Calendar {
+            draw_agenda(s, c, st, mut v)
         } else {
         v.col("channels", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
             v.row("channels-head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
@@ -597,7 +605,7 @@ priv fn draw_emote_preview(s: AppState, st: UiStyles, mut v: ui.View<Msg>, draft
     }
 }
 
-priv fn draw_error_banner(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+pub fn draw_error_banner(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
     v.row("error-banner", ui.Box { w: .Fill, h: .Hug, min_h: 52.0, gap: 12.0, align: .Center, style: st.banner }) { mut v =>
         draw_icon(s, mut v, "icon", .Warning, .Red)
         v.text_box("error-text", s.error_banner, .Fill, .Hug, st.banner_text)
@@ -628,7 +636,7 @@ priv fn draw_empty_feed(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_bottom_bar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+pub fn draw_bottom_bar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
     v.rect("bottom-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
     if !s.vim.enabled {
         v.row("status-line", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 16.0, align: .Center, style: st.bottom_bar }) { mut v =>
@@ -1052,7 +1060,7 @@ priv fn draw_chat(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Ms
 
 // --- Dialogs ---
 
-priv fn dialog_head(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, title: str, close_key: str) {
+pub fn dialog_head(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, title: str, close_key: str) {
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         v.text("title", title, st.dialog_title)
         v.describe_heading()
@@ -1191,7 +1199,7 @@ priv fn draw_settings(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
 }
 
 /// On/off switch. The thumb position shows the state as well as the color.
-priv fn draw_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+pub fn draw_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
     let c = crimson_colors()
     let track = v.style(ui.Style {
         bg: .Some(if on { c.crimson } else { c.raised_strong })
@@ -1262,7 +1270,11 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_rail(s, c, st, mut v)
             draw_sidebar(s, c, st, mut v)
-            if s.view == .Chats { draw_chat(s, c, st, mut v) } else { draw_feed(s, c, st, mut v) }
+            match s.view {
+                .Chats => draw_chat(s, c, st, mut v)
+                .Calendar => draw_calendar(s, c, st, mut v)
+                .Teams => draw_feed(s, c, st, mut v)
+            }
             draw_drawer(s, st, mut v)
         }
         draw_team_tip(s, st, mut v)
@@ -1272,6 +1284,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             .Help => draw_help(s, st, mut v)
             .Settings => draw_settings(s, st, mut v)
             .ConfirmDelete => draw_delete_dialog(s, st, mut v)
+            .Meeting => draw_meeting(s, st, mut v)
+            .NewMeeting => draw_new_meeting(s, st, mut v)
             .None => ()
         }
     }

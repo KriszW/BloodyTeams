@@ -34,6 +34,13 @@ pub enum Icon {
     Comment
     Attach
     NewChat
+    Calendar
+    AddMeeting
+    Video
+    Left
+    Right
+    Place
+    Clock
 }
 
 priv fn icon_index(i: Icon) -> u64 {
@@ -68,6 +75,13 @@ priv fn icon_index(i: Icon) -> u64 {
         .Comment => 27u64
         .Attach => 28u64
         .NewChat => 29u64
+        .Calendar => 30u64
+        .AddMeeting => 31u64
+        .Video => 32u64
+        .Left => 33u64
+        .Right => 34u64
+        .Place => 35u64
+        .Clock => 36u64
     }
 }
 

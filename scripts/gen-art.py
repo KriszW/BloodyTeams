@@ -18,7 +18,8 @@ arrow_reply_20_regular delete_20_regular arrow_up_20_filled arrow_down_20_filled
 warning_20_filled cloud_off_20_regular checkmark_20_filled chevron_up_down_20_regular
 send_20_regular shield_checkmark_20_regular dismiss_circle_20_regular person_20_regular
 people_team_20_regular chat_empty_20_regular comment_20_regular
-attach_20_regular chat_add_20_regular""".split()
+attach_20_regular chat_add_20_regular calendar_ltr_20_regular calendar_add_20_regular
+video_20_regular chevron_left_20_regular chevron_right_20_regular location_20_regular clock_20_regular""".split()
 
 EMOTES = """1f44d 2764-fe0f 1f602 1f62e 1f622 1f621 1f525 1f680 1f440 1f389 1f44f 1f64f
 1f44c 1f44e 1f4af 2705 274c 1f914 1f642 1f600 1f609 1f60e 1f60d 1f973 1f605 1f62d

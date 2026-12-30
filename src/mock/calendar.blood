@@ -1,0 +1,175 @@
+/// The mock's calendar: the same working week over and over, plus whatever the client creates.
+namespace bloodyteams.mock
+
+/// Answer given to an event, or that it was cancelled.
+@derive(Eq, Show)
+pub struct EventMark {
+    pub id: str
+    pub response: str = ""
+    pub cancelled: bool = false
+}
+
+/// `days | start | minutes | title | organizer | invited | place | online | my answer | notes`, with days counted
+/// from Monday as 0.
+priv fn weekly_table() -> Vec<str> {
+    [
+        "01234|9:15|15|Daily stand-up|u-maya|u-maya,u-devon,u-sora,u-liam||y|accepted|What's done, what's next, what's in the way.",
+        "0|10:00|60|Sprint planning|u-alex|u-maya,u-devon,u-sora,u-liam|Room Ada|y|organizer|Please bring estimates for your top three items.",
+        "0|14:00|30|One-to-one with Maya|u-maya|u-maya||y|accepted|",
+        "1|11:00|60|Architecture review|u-devon|u-devon,u-maya,u-liam|Room Turing|y|accepted|Topic: background sync and search index rebuilds.",
+        "1|11:30|30|Customer call: Nordics rollout|u-liam|u-liam,u-sora||y|none|Agenda is in the shared notes.",
+        "1|15:00|45|Interview: Senior Engineer|u-sora|u-sora|Room Hopper|n|tentativelyAccepted|",
+        "2|10:00|45|Design critique|u-sora|u-sora,u-maya||y|accepted|Settings and empty states.",
+        "2|13:00|60|Lunch and learn: GPU text rendering|u-maya|u-maya,u-devon,u-sora,u-liam|Canteen|n|none|Pizza is on us.",
+        "3|14:00|60|Roadmap sync|u-alex|u-maya,u-sora||y|organizer|Decide what moves to next quarter.",
+        "3|14:30|60|Security office hours|u-devon|u-devon|Room Lovelace|y|none|Drop in with any question.",
+        "3|15:00|30|Release go or no-go|u-liam|u-liam,u-maya||y|accepted|",
+        "4|11:00|60|Product demo|u-sora|u-sora,u-maya,u-devon,u-liam|Auditorium|y|accepted|Everyone is welcome.",
+        "4|16:00|45|Retrospective|u-alex|u-maya,u-devon,u-sora,u-liam||y|organizer|",
+        "2|all|0|Release freeze|u-liam|u-liam||n|accepted|No merges to the release branch.",
+    ]
+}
+
+priv fn recipient(name: str, address: str) -> bloodyteams.api.GraphRecipientDto {
+    bloodyteams.api.GraphRecipientDto { email: .Some(bloodyteams.api.GraphEmailDto { name: .Some(name.clone()), address: .Some(address.clone()) }) }
+}
+
+priv fn at_utc(min: i64) -> Option<bloodyteams.api.GraphDateTimeDto> {
+    .Some(bloodyteams.api.GraphDateTimeDto { date_time: "${bloodyteams.model.format_civil_minute(min)}.0000000", time_zone: "UTC" })
+}
+
+priv fn status(r: str) -> Option<bloodyteams.api.GraphResponseStatusDto> {
+    .Some(bloodyteams.api.GraphResponseStatusDto { response: r.clone() })
+}
+
+priv fn join_link(id: str) -> Option<bloodyteams.api.GraphOnlineMeetingDto> {
+    .Some(bloodyteams.api.GraphOnlineMeetingDto { join_url: .Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_$id%40thread.v2/0") })
+}
+
+priv fn MockTeamsDb.person(db: MockTeamsDb, id: str) -> (str, str) {
+    for u in db.users {
+        if u.id == id { return (u.display_name.clone(), u.mail.clone()) }
+    }
+    (id.clone(), "")
+}
+
+priv fn MockTeamsDb.weekly_event(db: MockTeamsDb, line: str, day: i64, k: u64) -> bloodyteams.api.GraphEventDto {
+    let f = line.split("|")
+    let all_day = f[1] == "all"
+    let start = day * 1440i64 + (bloodyteams.model.parse_clock(f[1]) ?? 0i64)
+    let length = if all_day { 1440i64 } else { bloodyteams.model.parse_length(f[2]) }
+    let id = "evt-$day-$k"
+    let mine = f[4] == db.me.id
+    let (org_name, org_mail) = db.person(f[4])
+    let attendees: Vec<bloodyteams.api.GraphAttendeeDto> = []
+    let n: u64 = 0
+    for uid in f[5].split(",") {
+        let (name, mail) = db.person(uid)
+        n += 1
+        attendees.push(bloodyteams.api.GraphAttendeeDto {
+            email: .Some(bloodyteams.api.GraphEmailDto { name: .Some(name), address: .Some(mail) })
+            status: status(if uid == f[4] { "organizer" } else if n % 3u64 == 0u64 { "tentativelyAccepted" } else { "accepted" })
+        })
+    }
+    bloodyteams.api.GraphEventDto {
+        id: id.clone()
+        subject: .Some(f[3].clone())
+        start: at_utc(start)
+        end: at_utc(start + length)
+        is_all_day: all_day
+        is_organizer: mine
+        organizer: .Some(recipient(org_name, org_mail))
+        response_status: status(f[8])
+        location: .Some(bloodyteams.api.GraphLocationDto { display_name: .Some(f[6].clone()) })
+        online_meeting: if f[7] == "y" { join_link(id) } else { .None }
+        body: .Some(bloodyteams.api.GraphBodyDto { content: bloodyteams.model.markdown_to_teams_html(f[9]) })
+        attendees: move attendees
+    }
+}
+
+/// Events overlapping a range of UTC minutes, earliest first. Cancelled ones are gone.
+pub fn MockTeamsDb.events_between(db: MockTeamsDb, from: i64, to: i64) -> Vec<bloodyteams.api.GraphEventDto> {
+    let out: Vec<bloodyteams.api.GraphEventDto> = []
+    let table = weekly_table()
+    let first = bloodyteams.model.floor_div(from, 1440i64)
+    // Never more than two months, whatever is asked for
+    for back in 0..std.num.clamp<i64>(bloodyteams.model.floor_div(to, 1440i64) - first + 1i64, 0i64, 62i64).to_u64() {
+        let day = first + back.to_i64()
+        for k in 0..table.len() {
+            if table[k].split("|")[0].contains("${bloodyteams.model.weekday_of(day)}") { out.push(db.weekly_event(table[k], day, k)) }
+        }
+    }
+    for e in db.events { out.push(e.clone()) }
+    let kept: Vec<bloodyteams.api.GraphEventDto> = []
+    for e in move out {
+        let gone = false
+        for m in db.event_marks {
+            if m.id != e.id { continue }
+            if m.cancelled { gone = true } else { e.response_status = status(m.response) }
+        }
+        let (a, b) = (minute_of(e.start), minute_of(e.end))
+        if gone || a >= to || b <= from { continue }
+        kept.push(move e)
+        let i = kept.len() - 1
+        while i > 0 && minute_of(kept[i - 1].start) > minute_of(kept[i].start) {
+            kept.swap(i - 1, i)
+            i -= 1
+        }
+    }
+    kept
+}
+
+priv fn minute_of(d: Option<bloodyteams.api.GraphDateTimeDto>) -> i64 {
+    match d {
+        .Some(v) => bloodyteams.model.parse_civil_minute(v.date_time) ?? 0i64
+        .None => 0i64
+    }
+}
+
+/// Value of `key` in a URL query, or empty.
+pub fn query_value(query: str, key: str) -> str {
+    for pair in query.split("&") {
+        if pair.starts_with("$key=") { return pair[key.len() + 1..pair.len()].clone() }
+    }
+    ""
+}
+
+/// Stores a new event, or `.None` when Graph would refuse it.
+pub fn MockTeamsDb.create_event(mut db: MockTeamsDb, p: bloodyteams.api.CreateEventPayload) -> Option<bloodyteams.api.GraphEventDto> {
+    let .Some(start) = bloodyteams.model.parse_civil_minute(p.start.date_time) else { return .None }
+    let .Some(end) = bloodyteams.model.parse_civil_minute(p.end.date_time) else { return .None }
+    if end < start { return .None }
+    db.next_id += 1
+    let id = "evt-new-${db.next_id}"
+    let attendees: Vec<bloodyteams.api.GraphAttendeeDto> = []
+    for a in p.attendees { attendees.push(bloodyteams.api.GraphAttendeeDto { email: a.email.clone(), status: status("none") }) }
+    let e = bloodyteams.api.GraphEventDto {
+        id: id.clone()
+        subject: .Some(p.subject.clone())
+        start: at_utc(start)
+        end: at_utc(end)
+        is_organizer: true
+        organizer: .Some(recipient(db.me.display_name, db.me.mail))
+        response_status: status("organizer")
+        location: .Some(bloodyteams.api.GraphLocationDto { display_name: p.location.display_name.clone() })
+        online_meeting: if p.is_online { join_link(id) } else { .None }
+        body: .Some(p.body.clone())
+        attendees: move attendees
+    }
+    db.events.push(e.clone())
+    .Some(e)
+}
+
+/// Applies `accept`, `tentativelyAccept`, `decline` or `cancel`. False when Graph would refuse.
+pub fn MockTeamsDb.mark_event(mut db: MockTeamsDb, id: str, action: str) -> bool {
+    if !id.starts_with("evt-") { return false }
+    let mark = match action {
+        "accept" => EventMark { id: id.clone(), response: "accepted" }
+        "tentativelyAccept" => EventMark { id: id.clone(), response: "tentativelyAccepted" }
+        "decline" => EventMark { id: id.clone(), response: "declined" }
+        "cancel" => EventMark { id: id.clone(), cancelled: true }
+        _ => return false
+    }
+    db.event_marks.push(move mark)
+    true
+}
