@@ -761,6 +761,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
         .OpenSearch => {
             s.modal = .Search
             s.vim.mode = .Search
+            s.search_query = ""
+            s.search_filter = .All
             s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
             s.search_selected = 0u64
             cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
@@ -925,6 +927,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
                 }
                 .OpenSearch => {
                     s.modal = .Search
+                    s.search_query = ""
+                    s.search_filter = .All
                     s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
                     s.search_selected = 0u64
                     cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))

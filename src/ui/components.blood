@@ -272,11 +272,13 @@ priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.Vi
                     v.field("post-subject-field", "Post Subject (title)...", s.draft_subject, subj_spec) { move txt =>
                         Msg.PostSubjectChanged { text: move txt }
                     }
+                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
                     let body_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.input_field }
                     v.field("post-body-field", "Write your post (Markdown supported)...", s.draft_body, body_spec) { move txt =>
                         Msg.PostBodyChanged { text: move txt }
                     }
                     v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SubmitNewPost)
+                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
 
                     v.row("composer-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                         let st_norm = if s.draft_importance == .Normal { st.btn_pill_active } else { st.btn_pill }
@@ -326,6 +328,7 @@ priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.Vi
                     Msg.VimCommandChanged { text: move txt }
                 }
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitVimCommand)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
                 v.button_box("btn-run-cmd", "Run", .Hug, .Fixed { pt: 28.0 }, st.btn_crimson, .SubmitVimCommand)
             } else {
                 v.text("vim-status", s.status_notice, st.text_muted)
@@ -379,6 +382,7 @@ priv fn draw_right_drawer(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
                                 Msg.ReplyBodyChanged { text: move txt }
                             }
                             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitReply)
+                            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
                             v.button_box("btn-send-reply", "Send Reply", .Fill, .Fixed { pt: 32.0 }, st.btn_crimson, .SubmitReply)
                         }
                     }
@@ -438,6 +442,7 @@ priv fn draw_search_modal(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
                 Msg.SearchQueryChanged { text: move txt }
             }
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SelectSearchHit { idx: s.search_selected })
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
 
             // Category filter pills
             v.row("search-filters", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>

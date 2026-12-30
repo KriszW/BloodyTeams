@@ -414,7 +414,18 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
         let p2 = decode_param(req.param(2u64))
         let path_str = std.text.from_utf8_slice(req.path()) ?? ""
         let body_str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
-        let method_name = "${req.method()}"
+        let method_name = match req.method() {
+            .Get => "GET"
+            .Post => "POST"
+            .Put => "PUT"
+            .Patch => "PATCH"
+            .Delete => "DELETE"
+            .Head => "HEAD"
+            .Options => "OPTIONS"
+            .Connect => "CONNECT"
+            .Trace => "TRACE"
+            .Query => "QUERY"
+        }
 
         std.sync.Shared.with_mutex(db, { mut state =>
             state.request_log.push("$method_name $path_str")
