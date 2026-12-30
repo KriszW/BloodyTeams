@@ -1,13 +1,165 @@
-/// Entrypoint stub for initial BloodyTeams workspace verification.
+/// BloodyTeams native desktop client entrypoint & CLI argument parser.
 namespace bloodyteams
+
+/// Parsed command-line configuration for launching BloodyTeams.
+@derive(Eq, Show)
+pub struct LaunchConfig {
+    pub show_version: bool = false
+    pub show_help: bool = false
+    pub use_embedded_mock: bool = true
+    pub server_url: str = ""
+    pub bearer_token: str = "bloodyteams-mock-token"
+    pub parse_error: Option<str> = .None
+}
 
 pub fn version_string() -> str {
     "BloodyTeams 0.1.0"
 }
 
+pub fn help_text() -> str {
+    """
+BloodyTeams 0.1.0 — Native Microsoft Teams client written in Blood
+
+USAGE:
+  bloodyteams [OPTIONS]
+
+OPTIONS:
+  --mock               Run with built-in local Mock Microsoft Teams HTTP server (default)
+  --server <URL>       Connect to a Teams or local mock API base URL
+  --token <TOKEN>      Bearer token used for API authentication
+  --version, -V        Print version information and exit
+  --help, -h           Print this help message and exit
+"""
+}
+
+/// Parses CLI arguments cleanly without trapping on missing option values.
+pub fn parse_args(args: Vec<str>) -> LaunchConfig {
+    let cfg = LaunchConfig {}
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        match a {
+            "--version" | "-V" => {
+                cfg.show_version = true
+                return cfg
+            }
+            "--help" | "-h" => {
+                cfg.show_help = true
+                return cfg
+            }
+            "--mock" => {
+                cfg.use_embedded_mock = true
+                cfg.server_url = ""
+            }
+            "--server" => {
+                if i + 1 >= n || args[i + 1].trim().is_empty() {
+                    cfg.parse_error = .Some("--server requires a URL argument")
+                    return cfg
+                }
+                i += 1
+                cfg.use_embedded_mock = false
+                cfg.server_url = args[i].trim().clone()
+            }
+            "--token" => {
+                if i + 1 >= n || args[i + 1].trim().is_empty() {
+                    cfg.parse_error = .Some("--token requires a token argument")
+                    return cfg
+                }
+                i += 1
+                cfg.bearer_token = args[i].trim().clone()
+            }
+            _ => {
+                cfg.parse_error = .Some("unknown argument: $a")
+                return cfg
+            }
+        }
+        i += 1
+    }
+    cfg
+}
+
+/// Launches the native GPU desktop window wired to `TeamsClient`.
+priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ui.WindowHost, http.Client
+} {
+    let client = bloodyteams.api.TeamsClient.for_mock(base_url, token)
+    let state = bloodyteams.ui.AppState.new(move client)
+    state.bootstrap_sync()
+
+    let sh = ui.Window.open(1280.0, 820.0, "BloodyTeams", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+
+    let scene = ui.Scene.new<bloodyteams.ui.Msg>(1280.0, 820.0)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let text = ui.OutlineText {}
+
+    loop {
+        let kind = scene.step_host_with(state, mut sh, bloodyteams.ui.draw_app)
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, active)
+        }
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+        let alive = sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+        if !alive { break }
+        if !state.pending_effects.is_empty() {
+            state.flush_api_effects()
+            state.flush_p2p_effects()
+            scene.invalidate()
+        }
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let _ = std.sys.Stdio.write_out("${version_string()}\n") catch { _ => () }
-        0u8
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        let cfg = parse_args(std.os.args())
+        if cfg.show_version {
+            let _: Option<()> = try std.sys.Stdio.write_out("${version_string()}\n")
+            return 0u8
+        }
+        if cfg.show_help {
+            let _: Option<()> = try std.sys.Stdio.write_out(help_text())
+            return 0u8
+        }
+        if cfg.parse_error is .Some(err) {
+            std.sys.Stdio.eprintln("bloodyteams: $err")
+            return 2u8
+        }
+
+        if cfg.use_embedded_mock {
+            let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+            defer std.sync.Shared.release_mutex(move db)
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move stop)
+
+            let bound = try bloodyteams.mock.bind_local_mock()
+            let .Ok((listener, _port, base_url)) = bound else {
+                std.sys.Stdio.eprintln("bloodyteams: failed to start local mock server")
+                return 1u8
+            }
+            defer std.sys.Net.close_quiet(move listener)
+
+            scope {
+                let srv = fork {
+                    let db_srv = db.share()
+                    defer std.sync.Shared.release_mutex(move db_srv)
+                    let stop_srv = stop.share()
+                    defer std.sync.Shared.release_atomic(move stop_srv)
+                    let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+                }
+                defer {
+                    stop.with({ a => a.store(true, .Release) })
+                    let _ = std.tasks.Task.join_ok(move srv)
+                }
+                run_desktop_window(base_url, cfg.bearer_token)
+            }
+        } else {
+            run_desktop_window(cfg.server_url, cfg.bearer_token)
+        }
     }
 }

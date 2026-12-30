@@ -1,0 +1,973 @@
+/// BloodyTeams native UI state, messages, pure state reducer, and HTTP/P2P effect runner.
+namespace bloodyteams.ui
+
+/// Which contextual right-side drawer is currently visible.
+@derive(Copy, Eq, Show)
+pub enum RightDrawer {
+    Closed
+    Thread
+    P2p
+}
+
+/// Which modal overlay is currently open above the main workspace.
+@derive(Copy, Eq, Show)
+pub enum ActiveModal {
+    None
+    Search
+    Help
+}
+
+/// Queued side effects produced by pure UI events (`on`) and flushed by `flush_api_effects`
+/// against a real `TeamsClient` (live Microsoft Teams or local Mock Teams HTTP server).
+@derive(Eq, Show)
+pub enum BackendEffect {
+    LoadChannels { team_id: str }
+    LoadPosts { team_id: str, channel_id: str }
+    CreatePost { team_id: str, channel_id: str, subject: str, body: str, importance: bloodyteams.model.PostImportance }
+    CreateReply { team_id: str, channel_id: str, post_id: str, body: str }
+    DeletePost { team_id: str, channel_id: str, post_id: str }
+    ToggleReaction { channel_id: str, post_id: str, key: str, add: bool }
+    SetPresence { status: bloodyteams.model.PresenceStatus }
+    RefreshWorkspace
+    P2pSendDemo { peer_idx: u64 }
+}
+
+/// All interactive UI events dispatched by clicks, keystrokes, fields, and Vim chords.
+@derive(Eq, Show)
+pub enum Msg {
+    SelectTeam { idx: u64 }
+    SelectChannel { idx: u64 }
+    SelectPost { idx: u64 }
+    OpenThread { idx: u64 }
+    CloseDrawer
+    ToggleP2pDrawer
+
+    ToggleNewPostComposer
+    CancelNewPostComposer
+    PostSubjectChanged { text: str }
+    PostBodyChanged { text: str }
+    SetPostImportance { importance: bloodyteams.model.PostImportance }
+    SubmitNewPost
+
+    ReplyBodyChanged { text: str }
+    SubmitReply
+
+    ToggleReaction { post_idx: u64, key: str }
+    DeletePost { post_idx: u64 }
+
+    SetPresence { status: bloodyteams.model.PresenceStatus }
+    CyclePresence
+
+    OpenSearch
+    CloseModal
+    SearchQueryChanged { text: str }
+    SetSearchFilter { filter: bloodyteams.search.SearchFilter }
+    SelectSearchHit { idx: u64 }
+
+    ToggleHelp
+    VimKey { ch: u32, ctrl: bool, cmd: bool }
+    VimCommandChanged { text: str }
+    SubmitVimCommand
+
+    P2pSendToPeer { peer_idx: u64 }
+    DismissError
+    Refresh
+    Quit
+}
+
+/// Complete client application state driving the Discord-style red-black native UI.
+pub struct AppState {
+    pub client: bloodyteams.api.TeamsClient
+    pub me: bloodyteams.model.UserProfile
+    pub users: Vec<bloodyteams.model.UserProfile>
+    pub teams: Vec<bloodyteams.model.Team>
+    pub all_channels: Vec<bloodyteams.model.Channel>
+    pub all_posts: Vec<bloodyteams.model.Post>
+
+    pub selected_team: u64 = 0u64
+    pub selected_channel: u64 = 0u64
+    pub selected_post: u64 = 0u64
+    pub open_thread_post_id: str = ""
+
+    pub drawer: RightDrawer = RightDrawer.Closed
+    pub modal: ActiveModal = ActiveModal.None
+
+    // New Post composer state (true post semantics: Subject + Body + Importance)
+    pub composer_open: bool = false
+    pub draft_subject: str = ""
+    pub draft_body: str = ""
+    pub draft_importance: bloodyteams.model.PostImportance = bloodyteams.model.PostImportance.Normal
+
+    // Thread reply composer state
+    pub reply_draft: str = ""
+
+    // Universal Fuzzy Search state
+    pub search_index: bloodyteams.search.SearchIndex
+    pub search_query: str = ""
+    pub search_filter: bloodyteams.search.SearchFilter = bloodyteams.search.SearchFilter.All
+    pub search_hits: Vec<bloodyteams.search.SearchHit> = []
+    pub search_selected: u64 = 0u64
+
+    // Vim preview state
+    pub vim: bloodyteams.vim.VimEngine
+
+    // P2P File Sharing preview state
+    pub p2p_peers: Vec<bloodyteams.p2p.PeerEntry>
+    pub p2p_transfers: Vec<bloodyteams.p2p.TransferItem> = []
+
+    // Error / Toast feedback & pending network effects
+    pub error_banner: str = ""
+    pub status_notice: str = "Connected"
+    pub pending_effects: Vec<BackendEffect> = []
+}
+
+/// Creates a fresh `AppState` configured for a `TeamsClient`.
+pub fn AppState.new(move client: bloodyteams.api.TeamsClient) -> AppState {
+    AppState {
+        client: move client
+        me: bloodyteams.model.UserProfile {
+            id: ""
+            display_name: "Connecting..."
+            presence: .Available
+        }
+        users: []
+        teams: []
+        all_channels: []
+        all_posts: []
+        search_index: bloodyteams.search.SearchIndex.new()
+        vim: bloodyteams.vim.VimEngine.new()
+        p2p_peers: bloodyteams.p2p.sample_lan_peers()
+        p2p_transfers: [
+            bloodyteams.p2p.TransferItem {
+                id: "xfer-seed-01"
+                filename: "release-notes-v0.1.tar.gz"
+                peer_name: "Maya Lin (LAN)"
+                size_bytes: 1_248_000u64
+                bytes_done: 1_248_000u64
+                sha256_short: "9f86d081884c"
+                incoming: true
+                status: .Verified
+            }
+        ]
+    }
+}
+
+/// Returns the channels belonging to the currently selected Team.
+pub fn AppState.active_channels(s: AppState) -> Vec<bloodyteams.model.Channel> {
+    if s.teams.is_empty() || s.selected_team >= s.teams.len() { return [] }
+    let tid = s.teams[s.selected_team].id
+    let out: Vec<bloodyteams.model.Channel> = []
+    for ch in s.all_channels {
+        if ch.team_id == tid { out.push(ch.clone()) }
+    }
+    out
+}
+
+/// Returns the currently selected Channel, if any.
+pub fn AppState.current_channel(s: AppState) -> Option<bloodyteams.model.Channel> {
+    let chans = s.active_channels()
+    if chans.is_empty() || s.selected_channel >= chans.len() { return .None }
+    .Some(chans[s.selected_channel].clone())
+}
+
+/// Returns the posts belonging to the currently selected Channel.
+pub fn AppState.active_posts(s: AppState) -> Vec<bloodyteams.model.Post> {
+    let .Some(ch) = s.current_channel() else { return [] }
+    let out: Vec<bloodyteams.model.Post> = []
+    for p in s.all_posts {
+        if p.channel_id == ch.id { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Returns the post currently open in the Thread Drawer, if any.
+pub fn AppState.open_thread_post(s: AppState) -> Option<bloodyteams.model.Post> {
+    if s.open_thread_post_id.is_empty() { return .None }
+    for p in s.all_posts {
+        if p.id == s.open_thread_post_id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Rebuilds the 3-tier hybrid fuzzy search index from all currently visible workspace state.
+pub fn AppState.rebuild_search_index(mut s: AppState) {
+    let p2p_files: Vec<(str, str)> = []
+    for tr in s.p2p_transfers {
+        p2p_files.push((tr.filename.clone(), tr.peer_name.clone()))
+    }
+    s.search_index.rebuild_workspace(
+        s.teams,
+        s.all_channels,
+        s.all_posts,
+        s.users,
+        p2p_files,
+    )
+    s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+    if s.search_selected >= s.search_hits.len() {
+        s.search_selected = 0u64
+    }
+}
+
+/// Replaces cached channels for a given `team_id`.
+priv fn replace_channels_for_team(mut all: Vec<bloodyteams.model.Channel>, team_id: str, move fresh: Vec<bloodyteams.model.Channel>) {
+    let kept: Vec<bloodyteams.model.Channel> = []
+    for ch in move std.mem.take(mut all) {
+        if ch.team_id != team_id { kept.push(move ch) }
+    }
+    for ch in move fresh {
+        kept.push(move ch)
+    }
+    all = move kept
+}
+
+/// Replaces cached posts for a given `channel_id`.
+priv fn replace_posts_for_channel(mut all: Vec<bloodyteams.model.Post>, channel_id: str, move fresh: Vec<bloodyteams.model.Post>) {
+    let kept: Vec<bloodyteams.model.Post> = []
+    for p in move std.mem.take(mut all) {
+        if p.channel_id != channel_id { kept.push(move p) }
+    }
+    for p in move fresh {
+        kept.push(move p)
+    }
+    all = move kept
+}
+
+/// Performs initial full bootstrap sync against the Teams API (`me`, `teams`, all channels, and all posts).
+pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
+    let me_res = try s.client.fetch_me()
+    match me_res {
+        .Ok(u) => {
+            s.client.me_id = u.id.clone()
+            s.me = move u
+            s.error_banner = ""
+        }
+        .Err(e) => {
+            s.error_banner = "Auth/Profile sync failed: $e"
+            return
+        }
+    }
+
+    let teams_res = try s.client.fetch_teams()
+    match teams_res {
+        .Ok(ts) => {
+            s.teams = move ts
+        }
+        .Err(e) => {
+            s.error_banner = "Failed to load Teams: $e"
+            return
+        }
+    }
+
+    s.all_channels.clear()
+    s.all_posts.clear()
+    let team_ids: Vec<str> = []
+    for t in s.teams { team_ids.push(t.id.clone()) }
+
+    for tid in move team_ids {
+        let ch_res = try s.client.fetch_channels(tid)
+        if ch_res is .Ok(chans) {
+            let chan_ids: Vec<str> = []
+            for ch in chans { chan_ids.push(ch.id.clone()) }
+            for ch in move chans { s.all_channels.push(move ch) }
+            for cid in move chan_ids {
+                let p_res = try s.client.fetch_posts(tid, cid, 50u64)
+                if p_res is .Ok(ps) {
+                    for p in move ps { s.all_posts.push(move p) }
+                }
+            }
+        }
+    }
+
+    // Build user roster from me + post/reply authors
+    s.users = [s.me.clone()]
+    for p in s.all_posts {
+        let exists = for u in s.users {
+            if u.id == p.sender_id { break true }
+        } else { false }
+        if !exists && !p.sender_id.is_empty() {
+            s.users.push(bloodyteams.model.UserProfile {
+                id: p.sender_id.clone()
+                display_name: p.sender_name.clone()
+                presence: .Available
+            })
+        }
+    }
+    let uids: Vec<str> = []
+    for u in s.users { uids.push(u.id.clone()) }
+    if (try s.client.fetch_presence(uids)) is .Ok(pres_list) {
+        for pair in pres_list {
+            for i in 0..s.users.len() {
+                if s.users[i].id == pair.0 { s.users[i].presence = pair.1 }
+            }
+            if s.me.id == pair.0 { s.me.presence = pair.1 }
+        }
+    }
+
+    s.selected_team = 0u64
+    s.selected_channel = 0u64
+    s.selected_post = 0u64
+    s.status_notice = "Synced ${s.teams.len()} teams · ${s.all_channels.len()} channels · ${s.all_posts.len()} posts"
+    s.rebuild_search_index()
+}
+
+/// Executes all pending HTTP API effects against `s.client` and reconciles UI state cleanly.
+/// Preserves user drafts on HTTP errors and surfaces a crimson error banner.
+pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
+    if s.pending_effects.is_empty() { return }
+    let queue = std.mem.take(mut s.pending_effects)
+    let remaining: Vec<BackendEffect> = []
+    let changed_search = false
+
+    for eff in move queue {
+        match move eff {
+            .LoadChannels { team_id } => {
+                match try s.client.fetch_channels(team_id) {
+                    .Ok(chans) => {
+                        replace_channels_for_team(mut s.all_channels, team_id, move chans)
+                        s.error_banner = ""
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Failed to load channels: $e"
+                }
+            }
+            .LoadPosts { team_id, channel_id } => {
+                match try s.client.fetch_posts(team_id, channel_id, 50u64) {
+                    .Ok(ps) => {
+                        replace_posts_for_channel(mut s.all_posts, channel_id, move ps)
+                        s.error_banner = ""
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Failed to load posts: $e"
+                }
+            }
+            .CreatePost { team_id, channel_id, subject, body, importance } => {
+                match try s.client.create_post(team_id, channel_id, subject, body, importance) {
+                    .Ok(created) => {
+                        s.all_posts.push(move created)
+                        s.draft_subject = ""
+                        s.draft_body = ""
+                        s.draft_importance = .Normal
+                        s.composer_open = false
+                        s.vim.enter_normal()
+                        s.error_banner = ""
+                        s.status_notice = "Post published"
+                        changed_search = true
+                    }
+                    .Err(e) => {
+                        // Preserve drafts so user does not lose their post on failure!
+                        s.error_banner = "Failed to publish post: $e"
+                    }
+                }
+            }
+            .CreateReply { team_id, channel_id, post_id, body } => {
+                match try s.client.create_reply(team_id, channel_id, post_id, body) {
+                    .Ok(rep) => {
+                        for i in 0..s.all_posts.len() {
+                            if s.all_posts[i].id == post_id {
+                                s.all_posts[i].replies.push(rep.clone())
+                                s.all_posts[i].reply_count = s.all_posts[i].replies.len()
+                                break
+                            }
+                        }
+                        s.reply_draft = ""
+                        s.vim.enter_normal()
+                        s.error_banner = ""
+                        s.status_notice = "Reply sent"
+                        changed_search = true
+                    }
+                    .Err(e) => {
+                        s.error_banner = "Failed to send reply: $e"
+                    }
+                }
+            }
+            .DeletePost { team_id, channel_id, post_id } => {
+                match try s.client.delete_post(team_id, channel_id, post_id) {
+                    .Ok(_) => {
+                        for i in 0..s.all_posts.len() {
+                            if s.all_posts[i].id == post_id {
+                                s.all_posts[i].deleted = true
+                                break
+                            }
+                        }
+                        s.error_banner = ""
+                        s.status_notice = "Post deleted"
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Failed to delete post: $e"
+                }
+            }
+            .ToggleReaction { channel_id, post_id, key, add } => {
+                match try s.client.set_reaction(channel_id, post_id, key, add, 1794474799021u64) {
+                    .Ok(_) => {
+                        let me_id = s.me.id.clone()
+                        for i in 0..s.all_posts.len() {
+                            if s.all_posts[i].id == post_id {
+                                let _ = bloodyteams.model.toggle_reaction_list(mut s.all_posts[i].reactions, key, me_id)
+                                break
+                            }
+                        }
+                        s.error_banner = ""
+                    }
+                    .Err(e) => s.error_banner = "Failed to toggle reaction: $e"
+                }
+            }
+            .SetPresence { status } => {
+                match try s.client.set_my_presence(status) {
+                    .Ok(_) => {
+                        s.me.presence = status
+                        for i in 0..s.users.len() {
+                            if s.users[i].id == s.me.id { s.users[i].presence = status }
+                        }
+                        s.error_banner = ""
+                        s.status_notice = "Status set to ${status.label()}"
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Failed to update presence: $e"
+                }
+            }
+            .RefreshWorkspace => {
+                s.bootstrap_sync()
+                changed_search = false
+            }
+            .P2pSendDemo { peer_idx } => {
+                remaining.push(.P2pSendDemo { peer_idx })
+            }
+        }
+    }
+    s.pending_effects = move remaining
+    if changed_search { s.rebuild_search_index() }
+}
+
+/// Flushes queued P2P demo transfers over a real local loopback TCP socket with SHA-256 verification.
+pub fn AppState.flush_p2p_effects(mut s: AppState) needs { std.sys.Net, std.tasks.Tasks } {
+    if s.pending_effects.is_empty() { return }
+    let queue = std.mem.take(mut s.pending_effects)
+    let remaining: Vec<BackendEffect> = []
+    let changed = false
+
+    for eff in move queue {
+        match move eff {
+            .P2pSendDemo { peer_idx } => {
+                if peer_idx < s.p2p_peers.len() {
+                    let peer_name = s.p2p_peers[peer_idx].display_name.clone()
+                    let payload = std.bytes.of_str("BloodyTeams P2P Verified Artifact — Team Snapshot v0.1.0\nSHA-256 chunked over BTP2 TCP.")
+                    let fname = "bloodyteams-snapshot-${s.p2p_transfers.len() + 1}.txt"
+                    let xfer_id = "xfer-${s.p2p_transfers.len() + 1}"
+                    let me_name = s.me.display_name.clone()
+
+                    let run_res: Option<(str, u64)> = try {
+                        let loopback = std.sys.Ipv4Addr.parse("127.0.0.1") catch { _ => fail bloodyteams.p2p.P2pError.Io { detail: "bad loopback" } }
+                        let listener = std.sys.Net.listen(
+                            std.sys.SocketAddr.V4 { ip: loopback, port: 0u16 },
+                            std.sys.ListenOptions {},
+                        ) catch { e => fail bloodyteams.p2p.P2pError.Io { detail: "$e" } }
+                        defer std.sys.Net.close_quiet(move listener)
+                        let port = std.sys.Net.local_port(listener) catch { e => fail bloodyteams.p2p.P2pError.Io { detail: "$e" } }
+                        let addr = std.sys.SocketAddr.V4 { ip: loopback, port }
+
+                        scope {
+                            let rx = fork {
+                                bloodyteams.p2p.receive_file_tcp(listener, bloodyteams.p2p.DEFAULT_MAX_FILE_BYTES, true)?
+                            }
+                            let tx_res = try bloodyteams.p2p.send_file_tcp(addr, xfer_id, me_name, fname, payload.view_of())
+                            let rx_res = std.tasks.Task.join(move rx)
+                            let offer = tx_res?
+                            let received = rx_res?
+                            (offer.sha256_hex, received.bytes.len())
+                        }
+                    }
+                    match run_res {
+                        .Some((hash_hex, nbytes)) => {
+                            let short_hash = if hash_hex.len() >= 12 { hash_hex[0..12].clone() } else { hash_hex }
+                            s.p2p_transfers.push(bloodyteams.p2p.TransferItem {
+                                id: move xfer_id
+                                filename: move fname
+                                peer_name: move peer_name
+                                size_bytes: nbytes
+                                bytes_done: nbytes
+                                sha256_short: move short_hash
+                                incoming: false
+                                status: .Verified
+                            })
+                            s.status_notice = "P2P transfer verified via SHA-256"
+                            changed = true
+                        }
+                        .None => {
+                            s.error_banner = "P2P transfer failed"
+                        }
+                    }
+                }
+            }
+            other => remaining.push(move other)
+        }
+    }
+    s.pending_effects = move remaining
+    if changed { s.rebuild_search_index() }
+}
+
+/// Switches to a Team by index and queues channel & post refresh effects.
+priv fn select_team_idx(mut s: AppState, idx: u64) {
+    if idx >= s.teams.len() { return }
+    s.selected_team = idx
+    s.selected_channel = 0u64
+    s.selected_post = 0u64
+    s.open_thread_post_id = ""
+    if s.drawer == .Thread { s.drawer = .Closed }
+    let tid = s.teams[idx].id.clone()
+    s.pending_effects.push(.LoadChannels { team_id: tid.clone() })
+    if s.current_channel() is .Some(ch) {
+        s.pending_effects.push(.LoadPosts { team_id: tid, channel_id: ch.id })
+    }
+}
+
+/// Switches to a Channel by index inside the current Team and queues post load.
+priv fn select_channel_idx(mut s: AppState, idx: u64) {
+    let chans = s.active_channels()
+    if idx >= chans.len() { return }
+    s.selected_channel = idx
+    s.selected_post = 0u64
+    s.open_thread_post_id = ""
+    if s.drawer == .Thread { s.drawer = .Closed }
+    s.pending_effects.push(.LoadPosts {
+        team_id: chans[idx].team_id.clone()
+        channel_id: chans[idx].id.clone()
+    })
+}
+
+/// Jumps directly to a SearchHit's Team, Channel, and optional Post Thread.
+priv fn jump_to_hit(mut s: AppState, hit: bloodyteams.search.SearchHit) {
+    s.modal = .None
+    s.vim.enter_normal()
+    if !hit.team_id.is_empty() {
+        for ti in 0..s.teams.len() {
+            if s.teams[ti].id == hit.team_id {
+                s.selected_team = ti
+                break
+            }
+        }
+    }
+    if !hit.channel_id.is_empty() {
+        let chans = s.active_channels()
+        for ci in 0..chans.len() {
+            if chans[ci].id == hit.channel_id {
+                s.selected_channel = ci
+                break
+            }
+        }
+    }
+    if !hit.post_id.is_empty() {
+        let posts = s.active_posts()
+        for pi in 0..posts.len() {
+            if posts[pi].id == hit.post_id {
+                s.selected_post = pi
+                s.open_thread_post_id = posts[pi].id.clone()
+                s.drawer = .Thread
+                break
+            }
+        }
+    } else if hit.kind == .File {
+        s.drawer = .P2p
+    }
+    s.status_notice = "Jumped to ${hit.title}"
+}
+
+priv fn apply_vim_command(mut s: AppState, move cmd: bloodyteams.vim.VimCommand, mut cmds: ui.Cmds<Msg>) {
+    match move cmd {
+        .SwitchTeam { query } => {
+            let hits = s.search_index.query(query, .Teams, 1u64)
+            if !hits.is_empty() {
+                jump_to_hit(mut s, hits[0].clone())
+            } else {
+                s.error_banner = "No team matching '$query'"
+            }
+        }
+        .SwitchChannel { query } => {
+            let hits = s.search_index.query(query, .Channels, 1u64)
+            if !hits.is_empty() {
+                jump_to_hit(mut s, hits[0].clone())
+            } else {
+                s.error_banner = "No channel matching '$query'"
+            }
+        }
+        .NewPost { subject } => {
+            s.composer_open = true
+            s.draft_subject = move subject
+            s.vim.enter_insert()
+            cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-body-field"))
+        }
+        .Search { query } => {
+            s.modal = .Search
+            s.search_query = move query
+            s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+            s.vim.mode = .Search
+            cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+        }
+        .SetStatus { status } => {
+            s.pending_effects.push(.SetPresence { status })
+        }
+        .OpenP2p => {
+            s.drawer = .P2p
+            s.status_notice = "Opened P2P File Sharing Drawer"
+        }
+        .ToggleHelp => {
+            s.modal = if s.modal == .Help { .None } else { .Help }
+        }
+        .Refresh => {
+            s.pending_effects.push(.RefreshWorkspace)
+        }
+        .Quit => cmds.quit()
+        .Unknown { raw } => {
+            s.error_banner = "Unknown Vim command: :$raw"
+        }
+    }
+}
+
+priv fn move_clamped(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let next = cur.to_i64() + delta
+    std.num.clamp<i64>(next, 0i64, (len - 1u64).to_i64()).to_u64()
+}
+
+/// Pure UI state reducer (`on`) called by both `ui.run` and headless UI-click E2E tests.
+pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SelectTeam { idx } => select_team_idx(mut s, idx)
+        .SelectChannel { idx } => select_channel_idx(mut s, idx)
+        .SelectPost { idx } => {
+            let posts = s.active_posts()
+            if idx < posts.len() { s.selected_post = idx }
+        }
+        .OpenThread { idx } => {
+            let posts = s.active_posts()
+            if idx < posts.len() {
+                s.selected_post = idx
+                s.open_thread_post_id = posts[idx].id.clone()
+                s.drawer = .Thread
+            }
+        }
+        .CloseDrawer => {
+            s.drawer = .Closed
+            s.open_thread_post_id = ""
+            if s.vim.pane == .ThreadDrawer { s.vim.pane = .PostFeed }
+        }
+        .ToggleP2pDrawer => {
+            s.drawer = if s.drawer == .P2p { .Closed } else { .P2p }
+        }
+
+        .ToggleNewPostComposer => {
+            s.composer_open = !s.composer_open
+            if s.composer_open {
+                s.vim.enter_insert()
+                cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-subject-field"))
+            } else {
+                s.vim.enter_normal()
+            }
+        }
+        .CancelNewPostComposer => {
+            s.composer_open = false
+            s.vim.enter_normal()
+            cmds.focus(ui.Id.none())
+        }
+        .PostSubjectChanged { text } => {
+            s.draft_subject = move text
+            s.vim.enter_insert()
+        }
+        .PostBodyChanged { text } => {
+            s.draft_body = move text
+            s.vim.enter_insert()
+        }
+        .SetPostImportance { importance } => {
+            s.draft_importance = importance
+        }
+        .SubmitNewPost => {
+            let .Some(ch) = s.current_channel() else {
+                s.error_banner = "Select a channel before publishing a post"
+                return move cmds
+            }
+            if s.draft_body.trim().is_empty() {
+                s.error_banner = "Post body cannot be empty"
+                return move cmds
+            }
+            s.pending_effects.push(.CreatePost {
+                team_id: ch.team_id
+                channel_id: ch.id
+                subject: s.draft_subject.clone()
+                body: s.draft_body.clone()
+                importance: s.draft_importance
+            })
+        }
+
+        .ReplyBodyChanged { text } => {
+            s.reply_draft = move text
+            s.vim.enter_insert()
+        }
+        .SubmitReply => {
+            let .Some(post) = s.open_thread_post() else {
+                s.error_banner = "No post thread open"
+                return move cmds
+            }
+            if s.reply_draft.trim().is_empty() {
+                s.error_banner = "Reply body cannot be empty"
+                return move cmds
+            }
+            s.pending_effects.push(.CreateReply {
+                team_id: post.team_id
+                channel_id: post.channel_id
+                post_id: post.id
+                body: s.reply_draft.clone()
+            })
+        }
+
+        .ToggleReaction { post_idx, key } => {
+            let posts = s.active_posts()
+            if post_idx < posts.len() {
+                let p = posts[post_idx]
+                let already = for r in p.reactions {
+                    if r.key == key && r.reacted_by_me { break true }
+                } else { false }
+                s.pending_effects.push(.ToggleReaction {
+                    channel_id: p.channel_id.clone()
+                    post_id: p.id.clone()
+                    key: move key
+                    add: !already
+                })
+            }
+        }
+        .DeletePost { post_idx } => {
+            let posts = s.active_posts()
+            if post_idx < posts.len() {
+                let p = posts[post_idx]
+                s.pending_effects.push(.DeletePost {
+                    team_id: p.team_id.clone()
+                    channel_id: p.channel_id.clone()
+                    post_id: p.id.clone()
+                })
+            }
+        }
+
+        .SetPresence { status } => {
+            s.pending_effects.push(.SetPresence { status })
+        }
+        .CyclePresence => {
+            let next = match s.me.presence {
+                .Available => bloodyteams.model.PresenceStatus.Busy
+                .Busy => bloodyteams.model.PresenceStatus.DoNotDisturb
+                .DoNotDisturb => bloodyteams.model.PresenceStatus.Away
+                .Away | .BeRightBack | .Offline => bloodyteams.model.PresenceStatus.Available
+            }
+            s.pending_effects.push(.SetPresence { status: next })
+        }
+
+        .OpenSearch => {
+            s.modal = .Search
+            s.vim.mode = .Search
+            s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+            s.search_selected = 0u64
+            cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+        }
+        .CloseModal => {
+            s.modal = .None
+            s.vim.enter_normal()
+            cmds.focus(ui.Id.none())
+        }
+        .SearchQueryChanged { text } => {
+            s.search_query = move text
+            s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+            s.search_selected = 0u64
+        }
+        .SetSearchFilter { filter } => {
+            s.search_filter = filter
+            s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+            s.search_selected = 0u64
+        }
+        .SelectSearchHit { idx } => {
+            if idx < s.search_hits.len() {
+                let hit = s.search_hits[idx].clone()
+                jump_to_hit(mut s, hit)
+                cmds.focus(ui.Id.none())
+            }
+        }
+
+        .ToggleHelp => {
+            s.modal = if s.modal == .Help { .None } else { .Help }
+            if s.modal == .None { s.vim.enter_normal() }
+        }
+
+        .VimCommandChanged { text } => {
+            s.vim.command_buf = move text
+        }
+        .SubmitVimCommand => {
+            let parsed = bloodyteams.vim.parse_command(s.vim.command_buf)
+            s.vim.enter_normal()
+            cmds.focus(ui.Id.none())
+            apply_vim_command(mut s, move parsed, mut cmds)
+        }
+
+        .VimKey { ch, ctrl, cmd } => {
+            let action = s.vim.handle_char(ch, ctrl, cmd)
+            match move action {
+                .Noop | .Pending => ()
+                .ModeChanged { .. } => {
+                    if ch == 27u32 { cmds.focus(ui.Id.none()) }
+                }
+                .MoveSelection { delta } => {
+                    match s.vim.pane {
+                        .ServerRail => {
+                            let next = move_clamped(s.selected_team, delta, s.teams.len())
+                            select_team_idx(mut s, next)
+                        }
+                        .ChannelList => {
+                            let chans = s.active_channels()
+                            let next = move_clamped(s.selected_channel, delta, chans.len())
+                            select_channel_idx(mut s, next)
+                        }
+                        .PostFeed | .ThreadDrawer => {
+                            let posts = s.active_posts()
+                            s.selected_post = move_clamped(s.selected_post, delta, posts.len())
+                        }
+                    }
+                }
+                .JumpTop => { s.selected_post = 0u64 }
+                .JumpBottom => {
+                    let posts = s.active_posts()
+                    if !posts.is_empty() { s.selected_post = posts.len() - 1u64 }
+                }
+                .JumpToIndex { one_based } => {
+                    let posts = s.active_posts()
+                    if !posts.is_empty() {
+                        let zero = if one_based > 0u64 { one_based - 1u64 } else { 0u64 }
+                        s.selected_post = std.num.min<u64>(zero, posts.len() - 1u64)
+                    }
+                }
+                .HalfPageDown => {
+                    let posts = s.active_posts()
+                    s.selected_post = move_clamped(s.selected_post, 3i64, posts.len())
+                }
+                .HalfPageUp => {
+                    let posts = s.active_posts()
+                    s.selected_post = move_clamped(s.selected_post, -3i64, posts.len())
+                }
+                .FocusPaneMove { dir } => {
+                    s.vim.pane = s.vim.pane.step(dir, s.drawer == .Thread)
+                    s.status_notice = "Pane: ${s.vim.pane.label()}"
+                }
+                .NextChannel => {
+                    let chans = s.active_channels()
+                    let next = move_clamped(s.selected_channel, 1i64, chans.len())
+                    select_channel_idx(mut s, next)
+                }
+                .PrevChannel => {
+                    let chans = s.active_channels()
+                    let next = move_clamped(s.selected_channel, -1i64, chans.len())
+                    select_channel_idx(mut s, next)
+                }
+                .NextTeam => {
+                    let next = move_clamped(s.selected_team, 1i64, s.teams.len())
+                    select_team_idx(mut s, next)
+                }
+                .PrevTeam => {
+                    let next = move_clamped(s.selected_team, -1i64, s.teams.len())
+                    select_team_idx(mut s, next)
+                }
+                .NextUnread | .PrevUnread => {
+                    let chans = s.active_channels()
+                    for ci in 0..chans.len() {
+                        if chans[ci].unread_count > 0u64 && ci != s.selected_channel {
+                            select_channel_idx(mut s, ci)
+                            break
+                        }
+                    }
+                }
+                .OpenSelected => {
+                    let posts = s.active_posts()
+                    if s.selected_post < posts.len() {
+                        s.open_thread_post_id = posts[s.selected_post].id.clone()
+                        s.drawer = .Thread
+                        s.vim.pane = .ThreadDrawer
+                    }
+                }
+                .FocusComposer | .StartNewPost => {
+                    s.composer_open = true
+                    cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-subject-field"))
+                }
+                .StartReply => {
+                    let posts = s.active_posts()
+                    if s.selected_post < posts.len() {
+                        s.open_thread_post_id = posts[s.selected_post].id.clone()
+                        s.drawer = .Thread
+                        cmds.focus(ui.key("root").child("workspace").child("right-drawer").child("reply-composer").child("reply-body-field"))
+                    }
+                }
+                .ToggleLike => {
+                    let posts = s.active_posts()
+                    if s.selected_post < posts.len() {
+                        let p = posts[s.selected_post]
+                        let already = for r in p.reactions {
+                            if r.key == "like" && r.reacted_by_me { break true }
+                        } else { false }
+                        s.pending_effects.push(.ToggleReaction {
+                            channel_id: p.channel_id.clone()
+                            post_id: p.id.clone()
+                            key: "like"
+                            add: !already
+                        })
+                    }
+                }
+                .YankSelected => {
+                    let posts = s.active_posts()
+                    if s.selected_post < posts.len() {
+                        s.vim.yank_register = posts[s.selected_post].body_text.clone()
+                        s.status_notice = "Yanked post to register"
+                    }
+                }
+                .ToggleVisualSelect => {
+                    s.status_notice = "Mode: ${s.vim.mode.badge()}"
+                }
+                .OpenSearch => {
+                    s.modal = .Search
+                    s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
+                    s.search_selected = 0u64
+                    cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+                }
+                .OpenCommandBar => {
+                    cmds.focus(ui.key("root").child("workspace").child("feed-col").child("vim-bar").child("vim-cmd-field"))
+                }
+                .ToggleHelp => {
+                    s.modal = if s.modal == .Help { .None } else { .Help }
+                }
+                .ToggleP2pDrawer => {
+                    s.drawer = if s.drawer == .P2p { .Closed } else { .P2p }
+                }
+                .CloseOverlay => {
+                    if s.modal != .None {
+                        s.modal = .None
+                    } else if s.composer_open {
+                        s.composer_open = false
+                    } else if s.drawer != .Closed {
+                        s.drawer = .Closed
+                        s.open_thread_post_id = ""
+                    }
+                    cmds.focus(ui.Id.none())
+                }
+                .ExecuteCommand { cmd } => {
+                    apply_vim_command(mut s, move cmd, mut cmds)
+                }
+                .InvalidChord { seq } => {
+                    s.status_notice = "Invalid Vim chord: $seq"
+                }
+            }
+        }
+
+        .P2pSendToPeer { peer_idx } => {
+            s.pending_effects.push(.P2pSendDemo { peer_idx })
+        }
+        .DismissError => {
+            s.error_banner = ""
+        }
+        .Refresh => {
+            s.pending_effects.push(.RefreshWorkspace)
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}

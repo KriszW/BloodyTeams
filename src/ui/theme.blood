@@ -1,0 +1,458 @@
+/// Red-black Obsidian & Crimson theme system for BloodyTeams.
+/// Hoists frame-scoped `ui.StyleId` handles once per `draw` pass so loops incur zero re-interning.
+namespace bloodyteams.ui
+
+/// Raw RGBA color tokens for the BloodyTeams Obsidian-Crimson palette.
+@derive(Copy)
+pub struct CrimsonColors {
+    pub void_black: ui.Color
+    pub obsidian_rail: ui.Color
+    pub obsidian_sidebar: ui.Color
+    pub obsidian_feed: ui.Color
+    pub card_surface: ui.Color
+    pub card_hover: ui.Color
+    pub card_selected: ui.Color
+    pub input_bg: ui.Color
+    pub modal_backdrop: ui.Color
+    pub modal_surface: ui.Color
+    pub border_subtle: ui.Color
+    pub border_crimson: ui.Color
+    pub crimson: ui.Color
+    pub crimson_bright: ui.Color
+    pub crimson_deep: ui.Color
+    pub crimson_tint: ui.Color
+    pub rose_soft: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub status_online: ui.Color
+    pub status_busy: ui.Color
+    pub status_dnd: ui.Color
+    pub status_away: ui.Color
+    pub status_offline: ui.Color
+    pub status_amber: ui.Color
+}
+
+/// Returns the signature BloodyTeams Obsidian & Crimson color palette.
+pub fn crimson_colors() -> CrimsonColors {
+    CrimsonColors {
+        void_black:       ui.Color.from_rgb(0x070709u32, 1.0)
+        obsidian_rail:    ui.Color.from_rgb(0x0a090cu32, 1.0)
+        obsidian_sidebar: ui.Color.from_rgb(0x100d12u32, 1.0)
+        obsidian_feed:    ui.Color.from_rgb(0x151117u32, 1.0)
+        card_surface:     ui.Color.from_rgb(0x1c161fu32, 1.0)
+        card_hover:       ui.Color.from_rgb(0x251c28u32, 1.0)
+        card_selected:    ui.Color.from_rgb(0x2d141bu32, 1.0)
+        input_bg:         ui.Color.from_rgb(0x0e0b10u32, 1.0)
+        modal_backdrop:   ui.Color.from_rgb(0x050406u32, 0.78)
+        modal_surface:    ui.Color.from_rgb(0x171219u32, 1.0)
+        border_subtle:    ui.Color.from_rgb(0x321c24u32, 1.0)
+        border_crimson:   ui.Color.from_rgb(0xb91c1cu32, 1.0)
+        crimson:          ui.Color.from_rgb(0xdc2626u32, 1.0)
+        crimson_bright:   ui.Color.from_rgb(0xef4444u32, 1.0)
+        crimson_deep:     ui.Color.from_rgb(0x7f1d1du32, 1.0)
+        crimson_tint:     ui.Color.from_rgb(0x3b1016u32, 1.0)
+        rose_soft:        ui.Color.from_rgb(0xfca5a5u32, 1.0)
+        text_primary:     ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+        text_secondary:   ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+        text_muted:       ui.Color.from_rgb(0xa1a1aau32, 1.0)
+        status_online:    ui.Color.from_rgb(0x22c55eu32, 1.0)
+        status_busy:      ui.Color.from_rgb(0xef4444u32, 1.0)
+        status_dnd:       ui.Color.from_rgb(0xdc2626u32, 1.0)
+        status_away:      ui.Color.from_rgb(0xf59e0bu32, 1.0)
+        status_offline:   ui.Color.from_rgb(0x71717au32, 1.0)
+        status_amber:     ui.Color.from_rgb(0xf97316u32, 1.0)
+    }
+}
+
+/// Maps a `PresenceStatus` to its indicator dot color.
+pub fn presence_color(c: CrimsonColors, st: bloodyteams.model.PresenceStatus) -> ui.Color {
+    match st {
+        .Available => c.status_online
+        .Busy => c.status_busy
+        .DoNotDisturb => c.status_dnd
+        .BeRightBack | .Away => c.status_away
+        .Offline => c.status_offline
+    }
+}
+
+/// Maps a `VimMode` to its status-bar badge background color.
+pub fn vim_mode_color(c: CrimsonColors, m: bloodyteams.vim.VimMode) -> ui.Color {
+    match m {
+        .Normal => c.crimson
+        .Insert => c.status_amber
+        .Command => c.crimson_bright
+        .Search => c.crimson_deep
+        .Visual => ui.Color.from_rgb(0xbe123cu32, 1.0)
+    }
+}
+
+/// Frame-scoped interned `ui.StyleId` table rebuilt once at the top of every `draw`.
+@derive(Copy)
+pub struct UiStyles {
+    pub root: ui.StyleId
+    pub rail: ui.StyleId
+    pub sidebar: ui.StyleId
+    pub feed_bg: ui.StyleId
+    pub drawer_bg: ui.StyleId
+    pub header_bar: ui.StyleId
+    pub status_bar: ui.StyleId
+    pub vim_bar: ui.StyleId
+
+    pub brand_badge: ui.StyleId
+    pub server_btn: ui.StyleId
+    pub server_btn_active: ui.StyleId
+    pub rail_tool_btn: ui.StyleId
+    pub rail_tool_btn_active: ui.StyleId
+
+    pub channel_row: ui.StyleId
+    pub channel_row_active: ui.StyleId
+
+    pub post_card: ui.StyleId
+    pub post_card_selected: ui.StyleId
+    pub reply_card: ui.StyleId
+    pub composer_card: ui.StyleId
+    pub error_banner: ui.StyleId
+
+    pub btn_crimson: ui.StyleId
+    pub btn_ghost: ui.StyleId
+    pub btn_pill: ui.StyleId
+    pub btn_pill_active: ui.StyleId
+    pub btn_danger: ui.StyleId
+
+    pub badge_high: ui.StyleId
+    pub badge_urgent: ui.StyleId
+    pub badge_unread: ui.StyleId
+    pub badge_p2p: ui.StyleId
+
+    pub input_field: ui.StyleId
+    pub input_field_active: ui.StyleId
+
+    pub text_title: ui.StyleId
+    pub text_post_subject: ui.StyleId
+    pub text_section: ui.StyleId
+    pub text_body: ui.StyleId
+    pub text_muted: ui.StyleId
+    pub text_crimson: ui.StyleId
+    pub text_mono: ui.StyleId
+
+    pub modal_backdrop: ui.StyleId
+    pub modal_panel: ui.StyleId
+    pub search_row: ui.StyleId
+    pub search_row_active: ui.StyleId
+}
+
+/// Interns all BloodyTeams styles into `v` for the current frame.
+pub fn intern_styles<Msg>(mut v: ui.View<Msg>, c: CrimsonColors) -> UiStyles {
+    let font_title = ui.Font { scale: 1.25, face: ui.FACE_BOLD }
+    let font_subject = ui.Font { scale: 1.15, face: ui.FACE_SEMIBOLD }
+    let font_section = ui.Font { scale: 0.9, face: ui.FACE_SEMIBOLD }
+    let font_body = ui.Font { scale: 1.0, face: ui.FACE_REGULAR }
+    let font_small = ui.Font { scale: 0.88, face: ui.FACE_REGULAR }
+    let font_mono = ui.Font { scale: 0.9, face: ui.FACE_MONO }
+
+    UiStyles {
+        root: v.style(ui.Style { bg: .Some(c.void_black), color: .Some(c.text_primary) })
+        rail: v.style(ui.Style {
+            bg: .Some(c.obsidian_rail)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            pad: ui.Insets.xy(10.0, 12.0)
+            clip_children: true
+        })
+        sidebar: v.style(ui.Style {
+            bg: .Some(c.obsidian_sidebar)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            pad: ui.Insets.all(10.0)
+            clip_children: true
+        })
+        feed_bg: v.style(ui.Style {
+            bg: .Some(c.obsidian_feed)
+            clip_children: true
+        })
+        drawer_bg: v.style(ui.Style {
+            bg: .Some(c.obsidian_sidebar)
+            border_w: 1.0
+            border: .Some(c.border_crimson)
+            pad: ui.Insets.all(12.0)
+            clip_children: true
+        })
+        header_bar: v.style(ui.Style {
+            bg: .Some(c.obsidian_sidebar)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            pad: ui.Insets.xy(14.0, 10.0)
+        })
+        status_bar: v.style(ui.Style {
+            bg: .Some(c.obsidian_rail)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            radius: 8.0
+            pad: ui.Insets.xy(8.0, 8.0)
+        })
+        vim_bar: v.style(ui.Style {
+            bg: .Some(c.obsidian_rail)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            pad: ui.Insets.xy(12.0, 6.0)
+        })
+
+        brand_badge: v.style(ui.Style {
+            bg: .Some(c.crimson)
+            color: .Some(c.text_primary)
+            radius: 12.0
+            pad: ui.Insets.xy(10.0, 8.0)
+            font: font_title
+        })
+        server_btn: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            hover_bg: .Some(c.crimson_tint)
+            pressed_bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            hover_border: .Some(c.crimson)
+            color: .Some(c.text_primary)
+            radius: 14.0
+            pad: ui.Insets.xy(8.0, 10.0)
+            font: font_subject
+        })
+        server_btn_active: v.style(ui.Style {
+            bg: .Some(c.crimson)
+            hover_bg: .Some(c.crimson_bright)
+            pressed_bg: .Some(c.crimson_deep)
+            border_w: 2.0
+            border: .Some(c.rose_soft)
+            color: .Some(c.text_primary)
+            radius: 12.0
+            pad: ui.Insets.xy(8.0, 10.0)
+            font: font_subject
+        })
+        rail_tool_btn: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            hover_bg: .Some(c.card_hover)
+            pressed_bg: .Some(c.crimson_tint)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            color: .Some(c.text_secondary)
+            radius: 10.0
+            pad: ui.Insets.xy(6.0, 8.0)
+            font: font_small
+        })
+        rail_tool_btn_active: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            hover_bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            color: .Some(c.rose_soft)
+            radius: 10.0
+            pad: ui.Insets.xy(6.0, 8.0)
+            font: font_small
+        })
+
+        channel_row: v.style(ui.Style {
+            bg: .Some(c.obsidian_sidebar)
+            hover_bg: .Some(c.card_hover)
+            pressed_bg: .Some(c.crimson_tint)
+            color: .Some(c.text_secondary)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 7.0)
+            font: font_body
+        })
+        channel_row_active: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            hover_bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            color: .Some(c.text_primary)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 7.0)
+            font: font_subject
+        })
+
+        post_card: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            hover_bg: .Some(c.card_hover)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            radius: 10.0
+            pad: ui.Insets.all(14.0)
+        })
+        post_card_selected: v.style(ui.Style {
+            bg: .Some(c.card_selected)
+            hover_bg: .Some(c.card_selected)
+            border_w: 1.5
+            border: .Some(c.crimson)
+            radius: 10.0
+            pad: ui.Insets.all(14.0)
+        })
+        reply_card: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+        composer_card: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            border_w: 1.5
+            border: .Some(c.crimson)
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+        })
+        error_banner: v.style(ui.Style {
+            bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.crimson_bright)
+            color: .Some(c.text_primary)
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 8.0)
+        })
+
+        btn_crimson: v.style(ui.Style {
+            bg: .Some(c.crimson)
+            hover_bg: .Some(c.crimson_bright)
+            pressed_bg: .Some(c.crimson_deep)
+            color: .Some(c.text_primary)
+            radius: 6.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            font: font_section
+        })
+        btn_ghost: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            hover_bg: .Some(c.card_hover)
+            pressed_bg: .Some(c.crimson_tint)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            color: .Some(c.text_secondary)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            font: font_small
+        })
+        btn_pill: v.style(ui.Style {
+            bg: .Some(c.obsidian_rail)
+            hover_bg: .Some(c.crimson_tint)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            color: .Some(c.text_secondary)
+            radius: 12.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: font_small
+        })
+        btn_pill_active: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            hover_bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            color: .Some(c.rose_soft)
+            radius: 12.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: font_small
+        })
+        btn_danger: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            hover_bg: .Some(c.crimson)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            color: .Some(c.rose_soft)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: font_small
+        })
+
+        badge_high: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            color: .Some(c.rose_soft)
+            radius: 4.0
+            pad: ui.Insets.xy(6.0, 2.0)
+            font: font_small
+        })
+        badge_urgent: v.style(ui.Style {
+            bg: .Some(c.crimson)
+            color: .Some(c.text_primary)
+            radius: 4.0
+            pad: ui.Insets.xy(6.0, 2.0)
+            font: font_section
+        })
+        badge_unread: v.style(ui.Style {
+            bg: .Some(c.crimson)
+            color: .Some(c.text_primary)
+            radius: 8.0
+            pad: ui.Insets.xy(6.0, 2.0)
+            font: font_small
+        })
+        badge_p2p: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            border_w: 1.0
+            border: .Some(c.crimson_bright)
+            color: .Some(c.rose_soft)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 3.0)
+            font: font_mono
+        })
+
+        input_field: v.style(ui.Style {
+            bg: .Some(c.input_bg)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            color: .Some(c.text_primary)
+            caret_ink: .Some(c.crimson_bright)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            font: font_body
+        })
+        input_field_active: v.style(ui.Style {
+            bg: .Some(c.input_bg)
+            border_w: 1.5
+            border: .Some(c.crimson_bright)
+            color: .Some(c.text_primary)
+            caret_ink: .Some(c.crimson_bright)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            font: font_body
+        })
+
+        text_title: v.style(ui.Style { color: .Some(c.text_primary), font: font_title })
+        text_post_subject: v.style(ui.Style { color: .Some(c.text_primary), font: font_subject })
+        text_section: v.style(ui.Style { color: .Some(c.rose_soft), font: font_section })
+        text_body: v.style(ui.Style { color: .Some(c.text_secondary), font: font_body })
+        text_muted: v.style(ui.Style { color: .Some(c.text_muted), font: font_small })
+        text_crimson: v.style(ui.Style { color: .Some(c.crimson_bright), font: font_section })
+        text_mono: v.style(ui.Style { color: .Some(c.rose_soft), font: font_mono })
+
+        modal_backdrop: v.style(ui.Style {
+            bg: .Some(c.modal_backdrop)
+            overlay: true
+            blocks_input: true
+            pad: ui.Insets.all(36.0)
+        })
+        modal_panel: v.style(ui.Style {
+            bg: .Some(c.modal_surface)
+            border_w: 1.5
+            border: .Some(c.crimson)
+            radius: 12.0
+            pad: ui.Insets.all(16.0)
+            shadow_blur: 24.0
+            shadow_dy: 8.0
+            shadow_alpha: 0.55
+        })
+        search_row: v.style(ui.Style {
+            bg: .Some(c.card_surface)
+            hover_bg: .Some(c.card_hover)
+            border_w: 1.0
+            border: .Some(c.border_subtle)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+        search_row_active: v.style(ui.Style {
+            bg: .Some(c.crimson_tint)
+            hover_bg: .Some(c.crimson_deep)
+            border_w: 1.0
+            border: .Some(c.crimson)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+    }
+}
