@@ -1,0 +1,710 @@
+/// Stateful local Mock Microsoft Teams API HTTP server.
+/// Implements Microsoft Graph v1.0, Teams Authz, chatsvc emotions, and Presence v1 routes
+/// with request audit logging, bearer auth enforcement, and fault injection for E2E testing.
+namespace bloodyteams.mock
+
+/// Fault injection mode for testing sad and bad error paths against the Mock Teams API.
+@derive(Copy, Eq, Show)
+pub enum FaultMode {
+    None
+    ForceStatus { status: u16 }
+    ForceMalformedJson
+}
+
+/// Complete mutable backend state backing the local Mock Microsoft Teams API server.
+pub struct MockTeamsDb {
+    pub me: bloodyteams.model.UserProfile
+    pub users: Vec<bloodyteams.model.UserProfile>
+    pub teams: Vec<bloodyteams.model.Team>
+    pub channels: Vec<bloodyteams.model.Channel>
+    pub posts: Vec<bloodyteams.model.Post>
+    pub expected_token: str = "bloodyteams-mock-token"
+    pub require_auth: bool = true
+    pub fault: FaultMode = FaultMode.None
+    pub next_id: u64 = 1800000000100u64
+    pub request_log: Vec<str> = []
+}
+
+/// Builds a rich, deterministic synthetic workspace with 3 Teams (Servers), 6 Channels (Sub-teams),
+/// threaded Posts with replies/reactions/attachments, and team members with varied presence.
+pub fn MockTeamsDb.seeded() -> MockTeamsDb {
+    let me = bloodyteams.model.UserProfile {
+        id: "u-alex"
+        display_name: "Alex Vance"
+        mail: "alex@crimsonlabs.dev"
+        title: "Staff Systems Engineer"
+        presence: .Available
+    }
+    let users: Vec<bloodyteams.model.UserProfile> = [
+        me.clone(),
+        bloodyteams.model.UserProfile { id: "u-maya", display_name: "Maya Lin", mail: "maya@crimsonlabs.dev", title: "Runtime Lead", presence: .Busy },
+        bloodyteams.model.UserProfile { id: "u-devon", display_name: "Devon Brooks", mail: "devon@crimsonlabs.dev", title: "Security Architect", presence: .Available },
+        bloodyteams.model.UserProfile { id: "u-sora", display_name: "Sora Patel", mail: "sora@crimsonlabs.dev", title: "UI Systems Engineer", presence: .Away },
+        bloodyteams.model.UserProfile { id: "u-liam", display_name: "Liam Cho", mail: "liam@crimsonlabs.dev", title: "Release Engineer", presence: .DoNotDisturb },
+    ]
+
+    let teams: Vec<bloodyteams.model.Team> = [
+        bloodyteams.model.Team {
+            id: "team-core"
+            display_name: "Core Engineering"
+            description: "Compiler, native GPU UI, and runtime performance"
+            initials: "CE"
+            unread_count: 2u64
+            position: 0u64
+        },
+        bloodyteams.model.Team {
+            id: "team-sec"
+            display_name: "Red Team Ops"
+            description: "Security audits, threat modeling, and zero-trust controls"
+            initials: "RT"
+            unread_count: 1u64
+            position: 1u64
+        },
+        bloodyteams.model.Team {
+            id: "team-partner"
+            display_name: "Partner Alliance"
+            description: "Cross-org release coordination and shared channels"
+            initials: "PA"
+            unread_count: 0u64
+            position: 2u64
+        },
+    ]
+
+    let channels: Vec<bloodyteams.model.Channel> = [
+        bloodyteams.model.Channel {
+            id: "19:core-general@thread.tacv2"
+            team_id: "team-core"
+            display_name: "General"
+            description: "Team-wide announcements and release milestones"
+            kind: .Standard
+            is_general: true
+            is_pinned: true
+            unread_count: 1u64
+            post_count: 2u64
+        },
+        bloodyteams.model.Channel {
+            id: "19:core-arch@thread.tacv2"
+            team_id: "team-core"
+            display_name: "architecture"
+            description: "RFCs, P2P file transfer protocols, and search indexing"
+            kind: .Standard
+            unread_count: 1u64
+            post_count: 1u64
+        },
+        bloodyteams.model.Channel {
+            id: "19:core-incidents@thread.tacv2"
+            team_id: "team-core"
+            display_name: "incident-response"
+            description: "Private war-room for production incidents and postmortems"
+            kind: .Private
+            unread_count: 0u64
+            mention_count: 1u64
+            post_count: 1u64
+        },
+        bloodyteams.model.Channel {
+            id: "19:sec-general@thread.tacv2"
+            team_id: "team-sec"
+            display_name: "General"
+            description: "Security operations brief and daily check-in"
+            kind: .Standard
+            is_general: true
+            unread_count: 1u64
+            post_count: 1u64
+        },
+        bloodyteams.model.Channel {
+            id: "19:sec-zt@thread.tacv2"
+            team_id: "team-sec"
+            display_name: "zero-trust"
+            description: "Token rotation, device verification, and sandboxing"
+            kind: .Private
+            post_count: 1u64
+        },
+        bloodyteams.model.Channel {
+            id: "19:partner-release@thread.tacv2"
+            team_id: "team-partner"
+            display_name: "joint-release"
+            description: "Shared channel for multi-platform release verification"
+            kind: .Shared
+            is_general: true
+            post_count: 1u64
+        },
+    ]
+
+    let posts: Vec<bloodyteams.model.Post> = [
+        bloodyteams.model.Post {
+            id: "1800000000001"
+            team_id: "team-core"
+            channel_id: "19:core-general@thread.tacv2"
+            subject: "BloodyTeams Native Client Alpha Kickoff"
+            sender_id: "u-maya"
+            sender_name: "Maya Lin"
+            created_at: "2026-12-30T09:00:00Z"
+            importance: .High
+            body_html: "<p>Welcome to <strong>BloodyTeams</strong>! Teams act as servers on the far-left rail, channels live in the crimson sidebar, and posts support full threaded replies.</p>"
+            body_text: "Welcome to BloodyTeams! Teams act as servers on the far-left rail, channels live in the crimson sidebar, and posts support full threaded replies."
+            reactions: [
+                bloodyteams.model.Reaction { key: "like", count: 2u64, reacted_by_me: false, users: ["u-maya", "u-devon"] },
+                bloodyteams.model.Reaction { key: "fire", count: 1u64, reacted_by_me: true, users: ["u-alex"] },
+            ]
+            attachments: [
+                bloodyteams.model.Attachment {
+                    id: "att-spec-01"
+                    name: "crimson-theme-spec.pdf"
+                    content_type: "application/pdf"
+                    url: "https://crimsonlabs.sharepoint.com/docs/crimson-theme-spec.pdf"
+                    size_bytes: 245760u64
+                }
+            ]
+            replies: [
+                bloodyteams.model.Reply {
+                    id: "1800000000011"
+                    post_id: "1800000000001"
+                    channel_id: "19:core-general@thread.tacv2"
+                    sender_id: "u-sora"
+                    sender_name: "Sora Patel"
+                    created_at: "2026-12-30T09:12:00Z"
+                    body_html: "<p>The obsidian-crimson contrast ratios passed WCAG AA across all panels.</p>"
+                    body_text: "The obsidian-crimson contrast ratios passed WCAG AA across all panels."
+                },
+                bloodyteams.model.Reply {
+                    id: "1800000000012"
+                    post_id: "1800000000001"
+                    channel_id: "19:core-general@thread.tacv2"
+                    sender_id: "u-liam"
+                    sender_name: "Liam Cho"
+                    created_at: "2026-12-30T09:20:00Z"
+                    body_html: "<p>CI matrices for Windows D3D12, macOS Metal, and Linux wgpu are ready to wire up.</p>"
+                    body_text: "CI matrices for Windows D3D12, macOS Metal, and Linux wgpu are ready to wire up."
+                },
+            ]
+            reply_count: 2u64
+            is_pinned: true
+        },
+        bloodyteams.model.Post {
+            id: "1800000000002"
+            team_id: "team-core"
+            channel_id: "19:core-general@thread.tacv2"
+            subject: "Preview Lab: Vim Motions, P2P Share, and Fuzzy Search"
+            sender_id: "u-alex"
+            sender_name: "Alex Vance"
+            created_at: "2026-12-30T10:15:00Z"
+            importance: .Normal
+            body_html: "<p>Press <code>/</code> or <code>Ctrl+K</code> to fuzzy-search everything visible. Use <code>j/k</code> to navigate posts, <code>Enter</code> to inspect a thread, and <code>:p2p</code> for direct LAN file transfer.</p>"
+            body_text: "Press / or Ctrl+K to fuzzy-search everything visible. Use j/k to navigate posts, Enter to inspect a thread, and :p2p for direct LAN file transfer."
+            reactions: [
+                bloodyteams.model.Reaction { key: "rocket", count: 3u64, reacted_by_me: true, users: ["u-alex", "u-maya", "u-sora"] },
+            ]
+            replies: []
+            reply_count: 0u64
+        },
+        bloodyteams.model.Post {
+            id: "1800000000003"
+            team_id: "team-core"
+            channel_id: "19:core-arch@thread.tacv2"
+            subject: "RFC-042: Hybrid Bitmask + Trigram + Radix Trie Fuzzy Index"
+            sender_id: "u-maya"
+            sender_name: "Maya Lin"
+            created_at: "2026-12-30T11:00:00Z"
+            importance: .Normal
+            body_html: "<p>By pairing a 64-bit ASCII bitmask prefilter with trigram posting lists and Smith-Waterman Gotoh scoring, sub-millisecond search stays consistent across 10k posts.</p>"
+            body_text: "By pairing a 64-bit ASCII bitmask prefilter with trigram posting lists and Smith-Waterman Gotoh scoring, sub-millisecond search stays consistent across 10k posts."
+            reactions: [
+                bloodyteams.model.Reaction { key: "like", count: 1u64, reacted_by_me: false, users: ["u-sora"] },
+            ]
+            replies: [
+                bloodyteams.model.Reply {
+                    id: "1800000000031"
+                    post_id: "1800000000003"
+                    channel_id: "19:core-arch@thread.tacv2"
+                    sender_id: "u-devon"
+                    sender_name: "Devon Brooks"
+                    created_at: "2026-12-30T11:08:00Z"
+                    body_html: "<p>Let us add a property test proving zero false negatives against linear scan.</p>"
+                    body_text: "Let us add a property test proving zero false negatives against linear scan."
+                },
+            ]
+            reply_count: 1u64
+        },
+        bloodyteams.model.Post {
+            id: "1800000000004"
+            team_id: "team-core"
+            channel_id: "19:core-incidents@thread.tacv2"
+            subject: "INC-209: Trouter Heartbeat Timeout Spike Resolved"
+            sender_id: "u-devon"
+            sender_name: "Devon Brooks"
+            created_at: "2026-12-30T11:45:00Z"
+            importance: .Urgent
+            body_html: "<p>Mitigated stale socket half-open detection by enforcing strict 30s ping cadence and immediate delta resync on <code>trouter.message_loss</code>.</p>"
+            body_text: "Mitigated stale socket half-open detection by enforcing strict 30s ping cadence and immediate delta resync on trouter.message_loss."
+            reactions: [
+                bloodyteams.model.Reaction { key: "eyes", count: 2u64, reacted_by_me: false, users: ["u-maya", "u-liam"] },
+            ]
+            replies: []
+            reply_count: 0u64
+        },
+        bloodyteams.model.Post {
+            id: "1800000000005"
+            team_id: "team-sec"
+            channel_id: "19:sec-general@thread.tacv2"
+            subject: "P2P Chunk Integrity Verification Audit"
+            sender_id: "u-devon"
+            sender_name: "Devon Brooks"
+            created_at: "2026-12-30T12:00:00Z"
+            importance: .High
+            body_html: "<p>Every P2P transfer chunk carries a SHA-256 digest and rejects path-traversal filenames before touching disk.</p>"
+            body_text: "Every P2P transfer chunk carries a SHA-256 digest and rejects path-traversal filenames before touching disk."
+            reactions: []
+            replies: []
+            reply_count: 0u64
+        },
+        bloodyteams.model.Post {
+            id: "1800000000006"
+            team_id: "team-sec"
+            channel_id: "19:sec-zt@thread.tacv2"
+            subject: "Memory-Only Bearer Token Policy"
+            sender_id: "u-devon"
+            sender_name: "Devon Brooks"
+            created_at: "2026-12-30T12:20:00Z"
+            importance: .Normal
+            body_html: "<p>Access tokens stay in RAM only and are never written to SQLite cache or diagnostic logs.</p>"
+            body_text: "Access tokens stay in RAM only and are never written to SQLite cache or diagnostic logs."
+            reactions: []
+            replies: []
+            reply_count: 0u64
+        },
+        bloodyteams.model.Post {
+            id: "1800000000007"
+            team_id: "team-partner"
+            channel_id: "19:partner-release@thread.tacv2"
+            subject: "Cross-Platform Release Bundle Checklist"
+            sender_id: "u-liam"
+            sender_name: "Liam Cho"
+            created_at: "2026-12-30T12:40:00Z"
+            importance: .Normal
+            body_html: "<p>Verifying signed checksums for Linux x64, macOS arm64, and Windows x64 bundles ahead of v0.1.0.</p>"
+            body_text: "Verifying signed checksums for Linux x64, macOS arm64, and Windows x64 bundles ahead of v0.1.0."
+            reactions: []
+            replies: []
+            reply_count: 0u64
+        },
+    ]
+
+    MockTeamsDb {
+        me: move me
+        users: move users
+        teams: move teams
+        channels: move channels
+        posts: move posts
+    }
+}
+
+priv fn post_to_dto(p: bloodyteams.model.Post) -> bloodyteams.api.GraphPostDto {
+    let reactions: Vec<bloodyteams.api.GraphReactionDto> = []
+    for r in p.reactions {
+        if r.users.is_empty() {
+            for _ in 0..r.count {
+                reactions.push(bloodyteams.api.GraphReactionDto {
+                    reaction_type: r.key.clone()
+                    user: .None
+                })
+            }
+        } else {
+            for uid in r.users {
+                reactions.push(bloodyteams.api.GraphReactionDto {
+                    reaction_type: r.key.clone()
+                    user: .Some(bloodyteams.api.GraphFromDto {
+                        user: .Some(bloodyteams.api.GraphIdentityDto { id: uid.clone(), display_name: uid.clone() })
+                    })
+                })
+            }
+        }
+    }
+    let attachments: Vec<bloodyteams.api.GraphAttachmentDto> = []
+    for a in p.attachments {
+        attachments.push(bloodyteams.api.GraphAttachmentDto {
+            id: a.id.clone()
+            name: a.name.clone()
+            content_type: a.content_type.clone()
+            content_url: a.url.clone()
+        })
+    }
+    let replies: Vec<bloodyteams.api.GraphReplyDto> = []
+    for rep in p.replies {
+        replies.push(reply_to_dto(rep))
+    }
+    bloodyteams.api.GraphPostDto {
+        id: p.id.clone()
+        created_date_time: p.created_at.clone()
+        last_edited_date_time: p.edited_at.clone()
+        deleted_date_time: if p.deleted { .Some("2026-12-30T13:00:00Z") } else { .None }
+        subject: if p.subject.is_empty() { .None } else { .Some(p.subject.clone()) }
+        importance: p.importance.as_api_str()
+        from: .Some(bloodyteams.api.GraphFromDto {
+            user: .Some(bloodyteams.api.GraphIdentityDto { id: p.sender_id.clone(), display_name: p.sender_name.clone() })
+        })
+        body: .Some(bloodyteams.api.GraphBodyDto { content_type: "html", content: p.body_html.clone() })
+        reactions: move reactions
+        attachments: move attachments
+        replies: move replies
+    }
+}
+
+priv fn reply_to_dto(r: bloodyteams.model.Reply) -> bloodyteams.api.GraphReplyDto {
+    bloodyteams.api.GraphReplyDto {
+        id: r.id.clone()
+        reply_to_id: .Some(r.post_id.clone())
+        created_date_time: r.created_at.clone()
+        last_edited_date_time: r.edited_at.clone()
+        deleted_date_time: if r.deleted { .Some("2026-12-30T13:00:00Z") } else { .None }
+        from: .Some(bloodyteams.api.GraphFromDto {
+            user: .Some(bloodyteams.api.GraphIdentityDto { id: r.sender_id.clone(), display_name: r.sender_name.clone() })
+        })
+        body: .Some(bloodyteams.api.GraphBodyDto { content_type: "html", content: r.body_html.clone() })
+        reactions: []
+    }
+}
+
+/// Decodes a percent-encoded route parameter safely.
+priv fn decode_param(raw: Option<str>) -> str {
+    let .Some(s) = raw else { return "" }
+    bloodyteams.api.decode_path_segment(s) catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Route IDs for `MockTeamsApp`.
+priv const ROUTE_AUTHZ: u32 = 1u32
+priv const ROUTE_ME: u32 = 2u32
+priv const ROUTE_TEAMS: u32 = 3u32
+priv const ROUTE_CHANNELS: u32 = 4u32
+priv const ROUTE_POSTS_LIST: u32 = 5u32
+priv const ROUTE_POSTS_CREATE: u32 = 6u32
+priv const ROUTE_REPLIES_LIST: u32 = 7u32
+priv const ROUTE_REPLIES_CREATE: u32 = 8u32
+priv const ROUTE_POST_PATCH: u32 = 9u32
+priv const ROUTE_POST_DELETE: u32 = 10u32
+priv const ROUTE_EMOTION_ADD: u32 = 11u32
+priv const ROUTE_EMOTION_DEL: u32 = 12u32
+priv const ROUTE_PRESENCE_GET: u32 = 13u32
+priv const ROUTE_PRESENCE_SET: u32 = 14u32
+
+/// `http.App` layer backed by a shared mutex-protected `MockTeamsDb`.
+pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/authsvc/v1.0/authz", ROUTE_AUTHZ)?
+        b.add(.Get, "/v1.0/me", ROUTE_ME)?
+        b.add(.Get, "/v1.0/me/joinedTeams", ROUTE_TEAMS)?
+        b.add(.Get, "/v1.0/teams/{teamId}/channels", ROUTE_CHANNELS)?
+        b.add(.Get, "/v1.0/teams/{teamId}/channels/{channelId}/messages", ROUTE_POSTS_LIST)?
+        b.add(.Post, "/v1.0/teams/{teamId}/channels/{channelId}/messages", ROUTE_POSTS_CREATE)?
+        b.add(.Get, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/replies", ROUTE_REPLIES_LIST)?
+        b.add(.Post, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/replies", ROUTE_REPLIES_CREATE)?
+        b.add(.Patch, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}", ROUTE_POST_PATCH)?
+        b.add(.Post, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/softDelete", ROUTE_POST_DELETE)?
+        b.add(.Put, "/api/chatsvc/emea/v1/users/ME/conversations/{convId}/messages/{msgId}/properties", ROUTE_EMOTION_ADD)?
+        b.add(.Delete, "/api/chatsvc/emea/v1/users/ME/conversations/{convId}/messages/{msgId}/properties", ROUTE_EMOTION_DEL)?
+        b.add(.Post, "/v1/presence/getpresence/", ROUTE_PRESENCE_GET)?
+        b.add(.Put, "/v1/me/forceavailability/", ROUTE_PRESENCE_SET)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let route_id = req.route_id()
+        let bearer = req.bearer()
+        let p0 = decode_param(req.param(0u64))
+        let p1 = decode_param(req.param(1u64))
+        let p2 = decode_param(req.param(2u64))
+        let path_str = std.text.from_utf8_slice(req.path()) ?? ""
+        let body_str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+        let method_name = "${req.method()}"
+
+        std.sync.Shared.with_mutex(db, { mut state =>
+            state.request_log.push("$method_name $path_str")
+
+            // Check injected fault mode first
+            match state.fault {
+                .ForceStatus { status } => {
+                    return http.Response.error_json(status, "injected_fault", "mock fault status $status")
+                }
+                .ForceMalformedJson => {
+                    return http.Response.text(200u16, "{corrupted-json-from-mock")
+                }
+                .None => ()
+            }
+
+            // Enforce Bearer authentication
+            if state.require_auth {
+                let .Some(tok) = bearer else {
+                    return http.Response.error_json(401u16, "unauthorized", "missing bearer token")
+                }
+                if tok != state.expected_token {
+                    return http.Response.error_json(401u16, "unauthorized", "invalid bearer token")
+                }
+            }
+
+            match route_id {
+                1u32 => {
+                    let resp = bloodyteams.api.AuthzResponseDto {
+                        tokens: .Some(bloodyteams.api.AuthzTokensDto {
+                            skype_token: "mock-skype-token-v1"
+                            expires_in: 3600u64
+                        })
+                        region_gtms: .None
+                    }
+                    http.Response.json(200u16, resp)
+                }
+                2u32 => {
+                    let dto = bloodyteams.api.GraphUserDto {
+                        id: state.me.id.clone()
+                        display_name: state.me.display_name.clone()
+                        mail: state.me.mail.clone()
+                        job_title: state.me.title.clone()
+                    }
+                    http.Response.json(200u16, dto)
+                }
+                3u32 => {
+                    let items: Vec<bloodyteams.api.GraphTeamDto> = []
+                    for t in state.teams {
+                        items.push(bloodyteams.api.GraphTeamDto {
+                            id: t.id.clone()
+                            display_name: t.display_name.clone()
+                            description: t.description.clone()
+                            is_archived: t.is_archived
+                        })
+                    }
+                    http.Response.json(200u16, bloodyteams.api.GraphTeamsListDto { value: move items })
+                }
+                4u32 => {
+                    let team_exists = for t in state.teams {
+                        if t.id == p0 { break true }
+                    } else { false }
+                    if !team_exists {
+                        return http.Response.error_json(404u16, "not_found", "team not found: $p0")
+                    }
+                    let items: Vec<bloodyteams.api.GraphChannelDto> = []
+                    for ch in state.channels {
+                        if ch.team_id == p0 {
+                            let mt = match ch.kind {
+                                .Standard => "standard"
+                                .Private => "private"
+                                .Shared => "shared"
+                            }
+                            items.push(bloodyteams.api.GraphChannelDto {
+                                id: ch.id.clone()
+                                display_name: ch.display_name.clone()
+                                description: ch.description.clone()
+                                membership_type: mt
+                            })
+                        }
+                    }
+                    http.Response.json(200u16, bloodyteams.api.GraphChannelsListDto { value: move items })
+                }
+                5u32 => {
+                    let chan_exists = for ch in state.channels {
+                        if ch.team_id == p0 && ch.id == p1 { break true }
+                    } else { false }
+                    if !chan_exists {
+                        return http.Response.error_json(404u16, "not_found", "channel not found: $p1")
+                    }
+                    let items: Vec<bloodyteams.api.GraphPostDto> = []
+                    for p in state.posts {
+                        if p.team_id == p0 && p.channel_id == p1 {
+                            items.push(post_to_dto(p))
+                        }
+                    }
+                    http.Response.json(200u16, bloodyteams.api.GraphPostsListDto { value: move items })
+                }
+                6u32 => {
+                    let chan_exists = for ch in state.channels {
+                        if ch.team_id == p0 && ch.id == p1 { break true }
+                    } else { false }
+                    if !chan_exists {
+                        return http.Response.error_json(404u16, "not_found", "channel not found")
+                    }
+                    let decoded = try std.json.decode<bloodyteams.api.CreatePostPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid post payload")
+                    }
+                    let body_plain = bloodyteams.model.html_to_plain(payload.body.content)
+                    if body_plain.trim().is_empty() {
+                        return http.Response.error_json(400u16, "bad_request", "post body cannot be empty")
+                    }
+                    state.next_id += 1
+                    let new_id = "${state.next_id}"
+                    let post = bloodyteams.model.Post {
+                        id: new_id
+                        team_id: p0.clone()
+                        channel_id: p1.clone()
+                        subject: payload.subject.trim().clone()
+                        sender_id: state.me.id.clone()
+                        sender_name: state.me.display_name.clone()
+                        created_at: "2026-12-30T13:15:00Z"
+                        importance: bloodyteams.model.PostImportance.parse(payload.importance)
+                        body_html: payload.body.content.clone()
+                        body_text: move body_plain
+                        reactions: []
+                        attachments: []
+                        replies: []
+                        reply_count: 0u64
+                    }
+                    let dto = post_to_dto(post)
+                    state.posts.push(move post)
+                    http.Response.json(201u16, dto)
+                }
+                7u32 => {
+                    for p in state.posts {
+                        if p.team_id == p0 && p.channel_id == p1 && p.id == p2 {
+                            let items: Vec<bloodyteams.api.GraphReplyDto> = []
+                            for r in p.replies { items.push(reply_to_dto(r)) }
+                            return http.Response.json(200u16, bloodyteams.api.GraphRepliesListDto { value: move items })
+                        }
+                    }
+                    http.Response.error_json(404u16, "not_found", "post not found")
+                }
+                8u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.CreateReplyPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid reply payload")
+                    }
+                    let body_plain = bloodyteams.model.html_to_plain(payload.body.content)
+                    if body_plain.trim().is_empty() {
+                        return http.Response.error_json(400u16, "bad_request", "reply body cannot be empty")
+                    }
+                    for i in 0..state.posts.len() {
+                        if state.posts[i].team_id == p0 && state.posts[i].channel_id == p1 && state.posts[i].id == p2 {
+                            state.next_id += 1
+                            let rep = bloodyteams.model.Reply {
+                                id: "${state.next_id}"
+                                post_id: p2.clone()
+                                channel_id: p1.clone()
+                                sender_id: state.me.id.clone()
+                                sender_name: state.me.display_name.clone()
+                                created_at: "2026-12-30T13:20:00Z"
+                                body_html: payload.body.content.clone()
+                                body_text: move body_plain
+                            }
+                            let dto = reply_to_dto(rep)
+                            state.posts[i].replies.push(move rep)
+                            state.posts[i].reply_count = state.posts[i].replies.len()
+                            return http.Response.json(201u16, dto)
+                        }
+                    }
+                    http.Response.error_json(404u16, "not_found", "post not found")
+                }
+                9u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.CreatePostPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid edit payload")
+                    }
+                    for i in 0..state.posts.len() {
+                        if state.posts[i].team_id == p0 && state.posts[i].channel_id == p1 && state.posts[i].id == p2 {
+                            state.posts[i].subject = payload.subject.trim().clone()
+                            state.posts[i].body_html = payload.body.content.clone()
+                            state.posts[i].body_text = bloodyteams.model.html_to_plain(payload.body.content)
+                            state.posts[i].edited_at = .Some("2026-12-30T13:25:00Z")
+                            return http.Response.json(200u16, post_to_dto(state.posts[i]))
+                        }
+                    }
+                    http.Response.error_json(404u16, "not_found", "post not found")
+                }
+                10u32 => {
+                    for i in 0..state.posts.len() {
+                        if state.posts[i].team_id == p0 && state.posts[i].channel_id == p1 && state.posts[i].id == p2 {
+                            state.posts[i].deleted = true
+                            return http.Response.empty(204u16)
+                        }
+                    }
+                    http.Response.error_json(404u16, "not_found", "post not found")
+                }
+                11u32 | 12u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.EmotionPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid emotion payload")
+                    }
+                    let want_add = route_id == 11u32
+                    for i in 0..state.posts.len() {
+                        if state.posts[i].channel_id == p0 && state.posts[i].id == p1 {
+                            let me_id = state.me.id.clone()
+                            let already = false
+                            for r in state.posts[i].reactions {
+                                if r.key == payload.emotions.key && r.reacted_by_me {
+                                    already = true
+                                }
+                            }
+                            if want_add && !already {
+                                let _ = bloodyteams.model.toggle_reaction_list(mut state.posts[i].reactions, payload.emotions.key, me_id)
+                            } else if !want_add && already {
+                                let _ = bloodyteams.model.toggle_reaction_list(mut state.posts[i].reactions, payload.emotions.key, me_id)
+                            }
+                            return http.Response.empty(200u16)
+                        }
+                    }
+                    http.Response.error_json(404u16, "not_found", "post not found for reaction")
+                }
+                13u32 => {
+                    let decoded = try std.json.decode<Vec<bloodyteams.api.PresenceQueryItemDto>>(body_str)
+                    let .Ok(items) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid presence request")
+                    }
+                    let out: Vec<bloodyteams.api.PresenceEntryDto> = []
+                    for item in items {
+                        let uid = if item.mri.starts_with("8:orgid:") {
+                            item.mri[8..item.mri.len()].clone()
+                        } else {
+                            item.mri.clone()
+                        }
+                        let avail = "Offline"
+                        for u in state.users {
+                            if u.id == uid {
+                                avail = u.presence.as_api_str()
+                                break
+                            }
+                        }
+                        out.push(bloodyteams.api.PresenceEntryDto {
+                            mri: item.mri.clone()
+                            presence: .Some(bloodyteams.api.PresenceDetailDto { availability: move avail })
+                        })
+                    }
+                    http.Response.json(200u16, out)
+                }
+                14u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.ForceAvailabilityPayload>(body_str)
+                    let .Ok(payload) = decoded else {
+                        return http.Response.error_json(400u16, "bad_request", "invalid availability payload")
+                    }
+                    let status = bloodyteams.model.PresenceStatus.parse(payload.availability)
+                    state.me.presence = status
+                    for i in 0..state.users.len() {
+                        if state.users[i].id == state.me.id {
+                            state.users[i].presence = status
+                        }
+                    }
+                    http.Response.empty(200u16)
+                }
+                _ => http.Response.error_json(404u16, "not_found", "unknown route")
+            }
+        })
+    }
+}
+
+/// Runs the local Mock Microsoft Teams API server on `listener` until `stop` becomes true.
+pub fn serve_until_stopped(
+    listener: std.os.Fd,
+    db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { MockTeamsApp(db) } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 100u64 }, { _ =>
+            let done = stop.with({ a => a.load(.Acquire) })
+            if done { http.TickAction.Stop } else { http.TickAction.Continue }
+        })?
+    }
+}
+
+/// Binds an ephemeral local loopback TCP listener (`127.0.0.1:0`) and returns `(listener, port, base_url)`.
+pub fn bind_local_mock() -> (std.os.Fd, u16, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen(0u16)?
+    let port = std.sys.Net.local_port(listener) catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        fail e
+    } }
+    (move listener, port, "http://127.0.0.1:$port")
+}

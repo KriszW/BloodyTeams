@@ -1,0 +1,159 @@
+/// Integration tests for the live local Mock Teams HTTP server over real loopback TCP sockets
+/// covering happy CRUD paths, sad auth/404/fault paths, and bad payload rejections.
+namespace bloodyteams.mock
+
+test "happy: live Mock Teams HTTP server serves teams, channels, posts, replies, reactions, and presence over real TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<MockTeamsDb>(MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = http.listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:$port"
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+
+                    let me = client.fetch_me()?
+                    assert me.id == "u-alex" && me.display_name == "Alex Vance"
+                    client.me_id = me.id.clone()
+
+                    let teams = client.fetch_teams()?
+                    assert teams.len() == 3 && teams[0].id == "team-core"
+
+                    let chans = client.fetch_channels("team-core")?
+                    assert chans.len() == 3 && chans[0].id == "19:core-general@thread.tacv2"
+
+                    let posts = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
+                    assert posts.len() == 2 && posts[0].replies.len() == 2
+
+                    // Create a new post over real HTTP POST
+                    let created = client.create_post(
+                        "team-core",
+                        "19:core-general@thread.tacv2",
+                        "Loopback E2E Post",
+                        "Testing **live HTTP** post creation.",
+                        .High,
+                    )?
+                    assert created.subject == "Loopback E2E Post"
+                    assert created.importance == .High
+                    assert created.body_text == "Testing live HTTP post creation."
+
+                    // Reply to that post over real HTTP POST
+                    let reply = client.create_reply(
+                        "team-core",
+                        "19:core-general@thread.tacv2",
+                        created.id,
+                        "First threaded reply!",
+                    )?
+                    assert reply.body_text == "First threaded reply!"
+                    let replies = client.fetch_replies("team-core", "19:core-general@thread.tacv2", created.id)?
+                    assert replies.len() == 1
+
+                    // Edit post
+                    let edited = client.edit_post(
+                        "team-core",
+                        "19:core-general@thread.tacv2",
+                        created.id,
+                        "Loopback E2E Post (Edited)",
+                        "Updated content",
+                    )?
+                    assert edited.subject == "Loopback E2E Post (Edited)" && edited.edited_at.is_some()
+
+                    // Add and remove reaction
+                    client.set_reaction("19:core-general@thread.tacv2", created.id, "rocket", true, 1700000000000u64)?
+                    let after_react = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
+                    assert after_react[2].reactions.len() == 1 && after_react[2].reactions[0].key == "rocket"
+
+                    client.set_reaction("19:core-general@thread.tacv2", created.id, "rocket", false, 1700000000001u64)?
+                    let after_unreact = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
+                    assert after_unreact[2].reactions.is_empty()
+
+                    // Update & read presence
+                    client.set_my_presence(.DoNotDisturb)?
+                    let pres = client.fetch_presence(["u-alex", "u-maya"])?
+                    assert pres.len() == 2 && pres[0].1 == .DoNotDisturb && pres[1].1 == .Busy
+
+                    // Soft delete
+                    client.delete_post("team-core", "19:core-general@thread.tacv2", created.id)?
+                    let after_del = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
+                    assert after_del[2].deleted
+                }
+            }
+        }
+
+        let log_count = std.sync.Shared.with_mutex(db, { st => st.request_log.len() })
+        assert log_count >= 12u64
+    }
+}
+
+test "sad and bad: live Mock Teams HTTP server enforces auth, returns 404, and injects 500 and corrupt JSON faults" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<MockTeamsDb>(MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let listener = http.listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:$port"
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    // Wrong token -> 401 Unauthorized
+                    let bad_client = bloodyteams.api.TeamsClient.for_mock(base_url, "wrong-token")
+                    assert (try bad_client.fetch_me()) == .Err(bloodyteams.api.ApiError.Unauthorized)
+
+                    // Missing team -> 404 NotFound
+                    let good = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    assert (try good.fetch_channels("team-nonexistent")) is .Err(bloodyteams.api.ApiError.NotFound { .. })
+
+                    // Inject 503 ServerError
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceStatus { status: 503u16 } })
+                    assert (try good.fetch_teams()) is .Err(bloodyteams.api.ApiError.ServerError { status: 503u16, .. })
+
+                    // Inject malformed JSON -> Decode error
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceMalformedJson })
+                    assert (try good.fetch_teams()) is .Err(bloodyteams.api.ApiError.Decode { .. })
+
+                    // Clear fault -> recovers cleanly
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .None })
+                    assert good.fetch_teams()?.len() == 3
+                }
+            }
+        }
+    }
+}
