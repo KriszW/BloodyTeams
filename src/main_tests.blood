@@ -1,0 +1,5 @@
+namespace bloodyteams
+
+test "version_string returns BloodyTeams release identifier" {
+    assert version_string() == "BloodyTeams 0.1.0"
+}

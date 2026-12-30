@@ -1,0 +1,26 @@
+/// BloodyTeams: a fast, native Microsoft Teams desktop client written in Blood
+/// with a red-black Discord-inspired layout, Vim motions, fast hybrid fuzzy search,
+/// and cross-platform P2P file sharing.
+Package {
+    name: "bloodyteams"
+    version: "0.1.0"
+    entry: "bloodyteams.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "trie", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "html", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "app", include: ["src/*.blood", "src/**/*.blood"], exclude: ["src/*_tests.blood", "src/**/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood", "src/**/*_tests.blood"] }
+    ]
+}

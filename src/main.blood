@@ -1,0 +1,13 @@
+/// Entrypoint stub for initial BloodyTeams workspace verification.
+namespace bloodyteams
+
+pub fn version_string() -> str {
+    "BloodyTeams 0.1.0"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let _ = std.sys.Stdio.write_out("${version_string()}\n") catch { _ => () }
+        0u8
+    }
+}

@@ -1,0 +1,28 @@
+# Blood build & store artifacts
+.blood/
+.toolchain/
+target/
+build/
+dist/
+*.k2
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Local runtime data & caches
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
