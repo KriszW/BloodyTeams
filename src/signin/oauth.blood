@@ -1,0 +1,174 @@
+/// Signing in to Microsoft: OAuth authorization code flow with PKCE, for an app without a secret.
+namespace bloodyteams.signin
+
+/// What the app asks to do on the user's behalf.
+pub const SCOPES: str = "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Team.ReadBasic.All https://graph.microsoft.com/Channel.ReadBasic.All https://graph.microsoft.com/ChannelMessage.Read.All https://graph.microsoft.com/ChannelMessage.Send https://graph.microsoft.com/ChannelMessage.ReadWrite https://graph.microsoft.com/Chat.ReadWrite https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Presence.Read.All https://graph.microsoft.com/Presence.ReadWrite"
+
+/// Which app registration to sign in through.
+@derive(Eq, Show)
+pub struct SignInConfig {
+    /// Application (client) ID from the Entra admin center.
+    pub client_id: str = ""
+    /// Directory ID or domain. Empty allows any work or school account.
+    pub tenant: str = ""
+    pub login_base: str = "https://login.microsoftonline.com"
+    pub graph_base: str = "https://graph.microsoft.com"
+    /// Where Windows is installed. Read once at startup, because the worker can't read the environment.
+    pub windows_root: str = "C:\\Windows"
+}
+
+/// Tokens from a finished sign-in. Never printed, logged or written to disk.
+@derive(Eq)
+pub struct Tokens {
+    pub access: str
+    pub refresh: str = ""
+    pub expires_in: i64 = 3600i64
+    /// Windows issued the token, so Windows is also asked to renew it.
+    pub from_windows: bool = false
+}
+
+@derive(Eq)
+pub struct Pkce {
+    pub verifier: str
+    pub state: str
+}
+
+@derive(std.Json)
+struct TokenDto {
+    access_token: Option<str> = .None
+    refresh_token: Option<str> = .None
+    expires_in: i64 = 3600i64
+    error: Option<str> = .None
+    error_description: Option<str> = .None
+}
+
+/// True for `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in hex.
+pub fn is_guid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if dash != (b == '-') || (!dash && !hex) { return false }
+    }
+    true
+}
+
+/// Directory in the sign-in address. `organizations` means any work or school account.
+pub fn SignInConfig.directory(cfg: SignInConfig) -> str {
+    let t = cfg.tenant.trim()
+    if t.is_empty() { "organizations" } else { t.clone() }
+}
+
+/// What's wrong with the setup, or empty. Both values end up in URLs and a script, so only plain ones pass.
+pub fn SignInConfig.problem(cfg: SignInConfig) -> str {
+    if !is_guid(cfg.client_id.trim()) { return "Enter the application (client) ID. It looks like 1a2b3c4d-0000-0000-0000-000000000000." }
+    let t = cfg.directory()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let plain = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.'
+        if !plain || t.len() > 253 { return "Enter the directory as an ID or a domain, such as contoso.com." }
+    }
+    ""
+}
+
+pub fn new_pkce() -> Pkce needs { std.sys.Random } fails { std.os.Errno } {
+    let a = std.sys.Random.bytes(32u64)?
+    let b = std.sys.Random.bytes(24u64)?
+    Pkce { verifier: std.enc.base64_str(a.view_of(), .UrlNoPad), state: std.enc.base64_str(b.view_of(), .UrlNoPad) }
+}
+
+pub fn challenge_of(verifier: str) -> str {
+    let sum = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    std.enc.base64_str(sum, .UrlNoPad)
+}
+
+pub fn redirect_uri(port: u16) -> str { "http://localhost:$port" }
+
+priv fn e(s: str) -> str { bloodyteams.api.encode_path_segment(s) }
+
+/// Page to open in the browser. `hint` is the account to preselect, or empty.
+pub fn authorize_url(cfg: SignInConfig, pkce: Pkce, port: u16, hint: str) -> str {
+    let scope_text = e("$SCOPES offline_access openid profile")
+    let url = "${cfg.login_base}/${e(cfg.directory())}/oauth2/v2.0/authorize?client_id=${e(cfg.client_id.trim())}&response_type=code&response_mode=query&redirect_uri=${e(redirect_uri(port))}&scope=$scope_text&state=${pkce.state}&code_challenge=${challenge_of(pkce.verifier)}&code_challenge_method=S256"
+    if hint.is_empty() { url } else { "$url&login_hint=${e(hint)}" }
+}
+
+/// Decoded value of `key` in a query string, or empty.
+pub fn query_param(query: str, key: str) -> str {
+    for pair in query.split("&") {
+        if !pair.starts_with("$key=") { continue }
+        let raw = pair[key.len() + 1..pair.len()].clone()
+        let decoded: Option<Vec<u8>> = try std.enc.percent_decode_form_bytes(std.bytes.of_str(raw).view_of())
+        let .Some(bytes) = decoded else { return "" }
+        return std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    }
+    ""
+}
+
+/// What the browser brought back.
+@derive(Eq)
+pub enum Callback {
+    /// Not an answer to this sign-in. Any program on the computer can call the address.
+    Ignore
+    Code { code: str }
+    Refused { why: str }
+}
+
+pub fn read_callback(query: str, state: str) -> Callback {
+    let got = query_param(query, "state")
+    if state.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(got).view_of(), std.bytes.of_str(state).view_of()) { return .Ignore }
+    let code = query_param(query, "code")
+    if !code.is_empty() { return .Code { code } }
+    let error = query_param(query, "error")
+    if error.is_empty() { return .Ignore }
+    .Refused { why: explain_refusal(error, query_param(query, "error_description")) }
+}
+
+/// Turns Microsoft's error into something to act on.
+pub fn explain_refusal(error: str, description: str) -> str {
+    let d = description
+    if d.contains("AADSTS65001") || d.contains("AADSTS90094") || d.contains("AADSTS90095") || error == "consent_required" {
+        return "Your organization hasn't approved this app yet. Ask an administrator to approve it, then try again."
+    }
+    if d.contains("AADSTS65004") || error == "access_denied" { return "Sign-in was cancelled in the browser." }
+    if d.contains("AADSTS50011") { return "The app registration is missing the redirect address http://localhost. Add it under Mobile and desktop applications." }
+    if d.contains("AADSTS7000218") { return "The app registration doesn't allow public client flows. Turn that on under Authentication." }
+    if d.contains("AADSTS700016") { return "Microsoft doesn't know this application ID in your organization. Check the ID and the directory." }
+    if d.contains("AADSTS90002") || d.contains("AADSTS900023") { return "Microsoft doesn't know this directory. Check its name or ID." }
+    if error == "invalid_grant" || error == "interaction_required" { return "Your sign-in has expired. Sign in again." }
+    let line = d.split("\n")[0].trim().clone()
+    if line.is_empty() { "Microsoft refused the sign-in ($error)." } else { bloodyteams.model.one_line(line, 200u64) }
+}
+
+priv fn ask_for_tokens(cfg: SignInConfig, form: str) -> Result<Tokens, str> needs { http.Client } {
+    let url = "${cfg.login_base}/${bloodyteams.api.encode_path_segment(cfg.directory())}/oauth2/v2.0/token"
+    let body = "client_id=${bloodyteams.api.encode_path_segment(cfg.client_id.trim())}&$form"
+    let made: Option<http.ClientRequest> = try http.ClientRequest.post(url).with_text_body(body).with_header("content-type", "application/x-www-form-urlencoded")
+    let .Some(req) = made else { return .Err("Couldn't prepare the sign-in request.") }
+    let sent: Option<http.ClientResponse> = try http.Client.execute(req)
+    let .Some(resp) = sent else { return .Err("Couldn't reach Microsoft to sign in. Check your connection and try again.") }
+    let read: Option<TokenDto> = try resp.json<TokenDto>()
+    let .Some(dto) = read else { return .Err("Microsoft sent an answer this app couldn't read. Try again.") }
+    let access = dto.access_token.clone() ?? ""
+    if !resp.is_ok() || access.is_empty() {
+        return .Err(explain_refusal(dto.error.clone() ?? "no token", dto.error_description.clone() ?? ""))
+    }
+    .Ok(Tokens { access, refresh: dto.refresh_token.clone() ?? "", expires_in: std.num.max<i64>(dto.expires_in, 60i64) })
+}
+
+pub fn redeem_code(cfg: SignInConfig, pkce: Pkce, port: u16, code: str) -> Result<Tokens, str> needs { http.Client } {
+    ask_for_tokens(cfg, "grant_type=authorization_code&code=${e(code)}&redirect_uri=${e(redirect_uri(port))}&code_verifier=${e(pkce.verifier)}")
+}
+
+/// Trades a refresh token for new tokens. Keeps the old refresh token if no new one comes.
+pub fn renew_tokens(cfg: SignInConfig, old: Tokens) -> Result<Tokens, str> needs { http.Client } {
+    if old.refresh.is_empty() { return .Err("Your sign-in has expired. Sign in again.") }
+    match ask_for_tokens(cfg, "grant_type=refresh_token&refresh_token=${bloodyteams.api.encode_path_segment(old.refresh)}") {
+        .Ok(t) => {
+            if t.refresh.is_empty() { t.refresh = old.refresh.clone() }
+            .Ok(t)
+        }
+        .Err(why) => .Err(why)
+    }
+}

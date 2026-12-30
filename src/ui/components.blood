@@ -387,6 +387,12 @@ priv fn draw_status_menu(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.
                     if current { draw_icon(s, mut v, "check", .Check, .Bright, 16.0) }
                 }
             }
+            v.rect("sign-out-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+            v.row("sign-out", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 11.0, align: .Center, style: st.list_row }) { mut v =>
+                v.on_click(.SignIn { msg: .SignOut })
+                v.describe_label("Sign out")
+                v.text("label", if s.signin.tokens.is_some() { "Sign out" } else { "Leave the sample company" }, st.body)
+            }
         }
     }
 }
@@ -1264,6 +1270,7 @@ priv fn draw_delete_dialog(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let c = crimson_colors()
     let st = intern_styles(mut v, c)
+    if s.signin.open { return draw_signin(s, st, mut v) }
     register_shortcuts(s, mut v)
 
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>

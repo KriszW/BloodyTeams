@@ -33,6 +33,9 @@ pub struct MockTeamsDb {
     /// Events the client created, on top of the weekly ones.
     pub events: Vec<bloodyteams.api.GraphEventDto> = []
     pub event_marks: Vec<EventMark> = []
+    pub logins: Vec<MockLogin> = []
+    /// Refresh token handed out last. Older ones stop working.
+    pub refresh_token: str = ""
 }
 
 /// Builds a rich, deterministic synthetic workspace with 3 Teams (Servers), 6 Channels (Sub-teams),
@@ -530,6 +533,14 @@ priv const ROUTE_CHAT_SEND: u32 = 18u32
 priv const ROUTE_CALENDAR: u32 = 19u32
 priv const ROUTE_EVENT_CREATE: u32 = 20u32
 priv const ROUTE_EVENT_ACTION: u32 = 21u32
+priv const ROUTE_AUTHORIZE: u32 = 22u32
+priv const ROUTE_TOKEN: u32 = 23u32
+priv const ROUTE_POST_REACT: u32 = 24u32
+priv const ROUTE_POST_UNREACT: u32 = 25u32
+priv const ROUTE_CHAT_REACT: u32 = 26u32
+priv const ROUTE_CHAT_UNREACT: u32 = 27u32
+priv const ROUTE_GRAPH_PRESENCE: u32 = 28u32
+priv const ROUTE_GRAPH_PRESENCE_SET: u32 = 29u32
 
 /// `http.App` layer backed by a shared mutex-protected `MockTeamsDb`.
 pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.App {
@@ -555,6 +566,14 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
         b.add(.Get, "/v1.0/me/calendarView", ROUTE_CALENDAR)?
         b.add(.Post, "/v1.0/me/events", ROUTE_EVENT_CREATE)?
         b.add(.Post, "/v1.0/me/events/{eventId}/{action}", ROUTE_EVENT_ACTION)?
+        b.add(.Get, "/{tenant}/oauth2/v2.0/authorize", ROUTE_AUTHORIZE)?
+        b.add(.Post, "/{tenant}/oauth2/v2.0/token", ROUTE_TOKEN)?
+        b.add(.Post, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/setReaction", ROUTE_POST_REACT)?
+        b.add(.Post, "/v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/unsetReaction", ROUTE_POST_UNREACT)?
+        b.add(.Post, "/v1.0/chats/{chatId}/messages/{msgId}/setReaction", ROUTE_CHAT_REACT)?
+        b.add(.Post, "/v1.0/chats/{chatId}/messages/{msgId}/unsetReaction", ROUTE_CHAT_UNREACT)?
+        b.add(.Post, "/v1.0/communications/getPresencesByUserId", ROUTE_GRAPH_PRESENCE)?
+        b.add(.Post, "/v1.0/me/presence/setUserPreferredPresence", ROUTE_GRAPH_PRESENCE_SET)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -592,6 +611,10 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
                 }
                 .None => ()
             }
+
+            // Signing in happens before there's a token
+            if route_id == 22u32 { return state.mock_authorize(std.text.from_utf8_slice(req.query()) ?? "") }
+            if route_id == 23u32 { return state.mock_token(body_str) }
 
             // Enforce Bearer authentication
             if state.require_auth {
@@ -954,6 +977,25 @@ pub layer MockTeamsApp(db: std.sync.Shared<std.sync.Mutex<MockTeamsDb>>): http.A
                         .Some(e) => http.Response.json(201u16, e)
                         .None => http.Response.error_json(400u16, "bad_request", "invalid event times")
                     }
+                }
+                24u32 | 25u32 => state.graph_react(p1, p2, body_str, route_id == 24u32)
+                26u32 | 27u32 => state.graph_react(p0, p1, body_str, route_id == 26u32)
+                28u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.GraphPresenceQuery>(body_str)
+                    let .Ok(q) = decoded else { return http.Response.error_json(400u16, "bad_request", "invalid presence query") }
+                    let list: Vec<bloodyteams.api.GraphPresenceDto> = []
+                    for u in state.users {
+                        for id in q.ids {
+                            if id == u.id { list.push(bloodyteams.api.GraphPresenceDto { id: id.clone(), availability: u.presence.as_api_str() }) }
+                        }
+                    }
+                    http.Response.json(200u16, bloodyteams.api.GraphPresenceListDto { value: list })
+                }
+                29u32 => {
+                    let decoded = try std.json.decode<bloodyteams.api.PreferredPresencePayload>(body_str)
+                    let .Ok(p) = decoded else { return http.Response.error_json(400u16, "bad_request", "invalid presence") }
+                    state.me.presence = bloodyteams.model.PresenceStatus.parse(p.availability)
+                    http.Response.empty(200u16)
                 }
                 21u32 => {
                     if state.mark_event(p0, p1) { http.Response.empty(202u16) } else { http.Response.error_json(404u16, "not_found", "event not found") }

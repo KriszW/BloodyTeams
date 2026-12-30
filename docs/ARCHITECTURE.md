@@ -1,20 +1,22 @@
 # BloodyTeams Architecture
 
-**BloodyTeams** is a fast, native desktop Microsoft Teams client built in **Blood 0.0.28** from our own protocol and systems research, featuring a **red-black obsidian & crimson** visual design and a **Discord-inspired workspace layout** where Teams behave as servers, sub-teams/channels behave as channels, and channel posts work as true structured posts with titles, importance levels, reactions, attachments, and dedicated reply threads.
+**BloodyTeams** is a fast, native desktop Microsoft Teams client built in **Blood 0.0.28** from our own protocol and systems research, featuring a **red-black obsidian & crimson** visual design and a **Discord-inspired workspace layout** with teams in a rail, their channels in a sidebar, and channel posts with titles, importance levels, reactions, attachments, and dedicated reply threads.
 
 ## Design Pillars
 
 1. **Zero-WebView Native GPU UI (`pkg/ui`)**: Renders directly via Blood's retained GPU UI engine — Metal on macOS, Direct3D 12 + DirectWrite on Windows (zero external DLLs), and Vulkan/wgpu + Wayland/X11 + HarfBuzz/FreeType on Linux.
 2. **Discord-Like Information Hierarchy**:
-   - **Far-Left Server Rail (72 pt):** Circular/squircle Team ("Server") badges with initials, active crimson indicator pills, unread badges, and quick toggles for Universal Fuzzy Search, P2P File Sharing, and Shortcuts Help.
-   - **Channel Sidebar (240 pt):** Active Team banner + grouped Sub-team Channels (`#` Standard, `🔒` Private, `↗` Shared) + unread/mention pills + bottom user presence control bar.
-   - **Structured Post Feed (flex fill):** Posts render as elevated obsidian cards with bold Subject titles, High/Urgent crimson badges, author + timestamp metadata, rich parsed content, interactive emoji reaction toggles, attachment chips, and clickable reply-thread summaries, paired with a New Post Composer (Subject + Body + Importance).
-   - **Right Contextual Drawer (340 pt collapsible):** Opens a Post's full Thread & Reply Composer on click/Enter, or switches to the P2P File Sharing drawer.
-   - **Modal Overlays:** Universal Fuzzy Search (`/` or `Ctrl+K`), Vim Command Bar (`:`), and Interactive Shortcuts Cheat Sheet (`?`).
+   - **Rail:** Chat, Calendar, team badges with initials and unread counts, keyboard shortcuts and Settings.
+   - **Sidebar:** the active team's channels with Teams' standard, private and shared icons. Shows the chat list or upcoming meetings in those views. Your status is at the bottom.
+   - **Main column:** the post feed, a chat, or the calendar week.
+   - **Thread drawer:** opens a post's thread and reply composer.
+   - **Dialogs:** search (`Ctrl+K`), Settings (`Ctrl+,`), keyboard shortcuts, meeting details and the new-meeting form.
 3. **Researched Microsoft Teams Protocol Layer (`src/api/`, `src/model/`)**:
    - Typed Microsoft Graph v1.0 client for Teams, Channels, Channel Posts (`$expand=replies`), Post Replies, Edits, and Soft-Deletes.
    - Teams internal service integration for Authz regional endpoint discovery (`regionGtms`), `chatsvc` emoji reactions (`properties?name=emotions`), Presence v1 batch lookup and availability updates, and Trouter WebSocket wire-frame parsing (`1:::`, `2::`, `3:::`, `5:::`, `6:::`).
    - Strict RFC 3986 path-segment encoding for Teams thread identifiers (`19:...@thread.tacv2`) and XSS-safe HTML/Markdown conversion using Blood's `pkg/html`.
+   - Chats, calendar events, meeting answers and cancellations through their standard Graph routes. Meeting times travel as UTC and are converted with the computer's time zone.
+   - After signing in there is only a Graph token, which the internal Teams services refuse. Reactions and presence then use Graph's own routes (`src/api/graph_extras.blood`).
 4. **Pure-Blood SQLite 3 Offline Cache (`src/cache/`)**:
    - Built on Blood's pure-Blood `pkg/sql` + `pkg/sql/sqlite` (`bsqlite`) engine with forward-only schema migrations (`schema_migrations`), WAL mode, and parameterized `sql"..."` queries.
 5. **Deterministic Headless Click-Through E2E Verification (`src/mock/`, `src/e2e_tests.blood`)**:
@@ -27,6 +29,7 @@
 |---|---|---|
 | `src/model/` | `bloodyteams.model` | Core domain structs (`Team`, `Channel`, `Post`, `Reply`, `Reaction`, `Attachment`, `UserProfile`, `PresenceStatus`), validation, HTML/Markdown codec |
 | `src/api/` | `bloodyteams.api` | Endpoint URL builders, regional endpoint rewriting, Trouter WebSocket frame codec, auth session/authz exchange, typed HTTP `TeamsClient` |
+| `src/signin/` | `bloodyteams.signin` | OAuth authorization code flow with PKCE and a loopback redirect, silent Windows account tokens, and the background worker that runs sign-in, renewal and the sample company |
 | `src/cache/` | `bloodyteams.cache` | Pure-Blood SQLite 3 offline persistence and forward-only schema migrations |
 | `src/mock/` | `bloodyteams.mock` | Stateful local Mock Microsoft Teams HTTP server (`http.App` + real loopback TCP) with synthetic seed workspace & fault injection |
 | `src/vim/` | `bloodyteams.vim` | Preview: Modal Vim motion engine (`Normal`/`Insert`/`Command`/`Search`/`Visual`), count prefixes, chords, ex-commands |

@@ -4,16 +4,21 @@
 namespace bloodyteams.settings
 
 /// User-editable preferences. Field defaults are the first-launch defaults.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Settings {
     /// Modal Vim motions, chords, and the `:` command bar. Opt-in.
     pub vim_motions: bool = false
+    /// App registration used to sign in. Neither value is secret.
+    pub client_id: str = ""
+    pub tenant: str = ""
 }
 
 /// On-disk shape. Every field is optional so files written by older versions still load.
 @derive(std.Json)
 struct SettingsFile {
     vim_motions: Option<bool> = .None
+    client_id: Option<str> = .None
+    tenant: Option<str> = .None
 }
 
 /// Outcome of reading the settings file.
@@ -24,13 +29,13 @@ pub struct LoadedSettings {
 }
 
 pub fn encode_settings(s: Settings) -> str {
-    std.json.encode<SettingsFile>(SettingsFile { vim_motions: .Some(s.vim_motions) })
+    std.json.encode<SettingsFile>(SettingsFile { vim_motions: .Some(s.vim_motions), client_id: .Some(s.client_id.clone()), tenant: .Some(s.tenant.clone()) })
 }
 
 /// Parses settings JSON, returning `.None` when the text is not a valid settings object.
 pub fn decode_settings(raw: str) -> Option<Settings> {
     match try std.json.decode<SettingsFile>(raw) {
-        .Ok(f) => .Some(Settings { vim_motions: f.vim_motions ?? false })
+        .Ok(f) => .Some(Settings { vim_motions: f.vim_motions ?? false, client_id: f.client_id.clone() ?? "", tenant: f.tenant.clone() ?? "" })
         .Err(_) => .None
     }
 }

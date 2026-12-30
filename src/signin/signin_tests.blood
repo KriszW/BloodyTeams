@@ -1,0 +1,77 @@
+/// Tests for sign-in requests, browser answers, and what Windows hands back.
+namespace bloodyteams.signin
+
+priv const ID: str = "1a2b3c4d-1111-2222-3333-444455556666"
+
+test "happy: the PKCE challenge matches the RFC 7636 example and each sign-in is unique" {
+    provide { std.sys.Host } {
+        assert challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let a = new_pkce()?
+        let b = new_pkce()?
+        assert a.verifier.len() == 43u64 && a.state.len() == 32u64
+        assert a.verifier != b.verifier && a.state != b.state
+    }
+}
+
+test "happy: the sign-in page address carries everything Microsoft needs, but not the verifier" {
+    let cfg = SignInConfig { client_id: ID }
+    let pkce = Pkce { verifier: "the-verifier", state: "the-state" }
+    let url = authorize_url(cfg, pkce, 5123u16, "alex@contoso.com")
+    assert url.starts_with("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize?")
+    let q = url.split("?")[1].clone()
+    assert query_param(q, "client_id") == ID && query_param(q, "redirect_uri") == "http://localhost:5123"
+    assert query_param(q, "response_type") == "code" && query_param(q, "code_challenge_method") == "S256"
+    assert query_param(q, "scope").contains("Calendars.ReadWrite") && query_param(q, "scope").contains("offline_access")
+    assert query_param(q, "login_hint") == "alex@contoso.com" && query_param(q, "state") == "the-state"
+    assert !url.contains("the-verifier")
+    assert bloodyteams.ui.is_openable_url(url)
+}
+
+test "sad: refusals are explained and a cancelled sign-in says so" {
+    assert read_callback("error=access_denied&error_description=x&state=s", "s") is .Refused { why } && why.contains("cancelled")
+    assert explain_refusal("invalid_request", "AADSTS50011: The redirect URI...").contains("http://localhost")
+    assert explain_refusal("invalid_client", "AADSTS7000218: ...").contains("public client")
+    assert explain_refusal("access_denied", "AADSTS65001: consent").contains("administrator")
+    assert explain_refusal("strange", "") == "Microsoft refused the sign-in (strange)."
+}
+
+test "bad: answers that don't belong to this sign-in are ignored" {
+    for q in ["", "code=abc", "code=abc&state=other", "state=s", "code=abc&state=", "code=abc&state=%zz"] { assert read_callback(q, "s") == .Ignore }
+    // With no sign-in running, nothing matches
+    assert read_callback("code=abc&state=", "") == .Ignore
+    assert read_callback("code=a%2Fb&state=s", "s") == .Code { code: "a/b" }
+}
+
+test "bad: an ID or directory that could change the URL or script is refused" {
+    assert SignInConfig { client_id: ID, tenant: "contoso.com" }.problem().is_empty()
+    for id in ["", "abc", "1a2b3c4d-1111-2222-3333-44445555666g", "1a2b3c4d-1111-2222-3333-4444555566667", "'; calc; '"] {
+        assert !SignInConfig { client_id: id.clone() }.problem().is_empty()
+    }
+    for t in ["a/b", "x'y", "a b", "a?b", "$$(calc)", "é.com"] { assert !SignInConfig { client_id: ID, tenant: t.clone() }.problem().is_empty() }
+}
+
+test "happy and bad: only a clean token from Windows is used" {
+    assert read_windows_answer("BT-OK eyJ0eXAiOiJKV1QiLCJhbGciOi\r\n") is .Some(t) && t.from_windows && t.access.starts_with("eyJ")
+    for out in ["", "BT-NO UserInteractionRequired", "BT-ERR no such type", "BT-OK ", "BT-OK short", "noise BT-OK eyJ0eXAiOiJKV1QiLCJhbGciOi", "BT-OK eyJ0eXAiOiJKV1Qi two parts here"] {
+        assert read_windows_answer(out).is_none()
+    }
+    let script = windows_script(SignInConfig { client_id: ID, tenant: "contoso.com" })
+    assert script.contains("'$ID'") && script.contains("microsoftonline.com/contoso.com'") && !script.contains("\"")
+}
+
+test "bad: Windows sign-in declines quietly when it can't be used" {
+    provide { std.sys.Host } {
+        // Elsewhere it isn't available. On Windows this app ID isn't known, so Windows refuses it.
+        assert windows_silent(SignInConfig { client_id: ID }).is_none()
+        assert windows_silent(SignInConfig { client_id: "nope" }).is_none()
+    }
+}
+
+test "sad: a stopped or replaced request drops its late answers" {
+    let b = SignInBox {}
+    b.ask(.Sample)
+    assert b.seq == 1u64 && b.cancel && b.request.is_some()
+    b.replies.push(.Failed { why: "late" })
+    b.stop()
+    assert b.seq == 2u64 && b.replies.is_empty() && b.request.is_none()
+}

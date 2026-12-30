@@ -1,0 +1,184 @@
+/// Tests for the sign-in screen, including a full sign-in against the mock's login pages.
+namespace bloodyteams.ui
+
+priv const APP_ID: str = "1a2b3c4d-1111-2222-3333-444455556666"
+
+priv fn sign(mut s: AppState, move msg: SignInMsg) { let _ = update_state(mut s, .SignIn { msg: move msg }, ui.Cmds.new<Msg>()) }
+
+priv fn signed_out() -> AppState {
+    let s = AppState.new(bloodyteams.api.TeamsClient.for_mock("http://127.0.0.1:1", "t"))
+    s.signin.open = true
+    s
+}
+
+test "happy: the sign-in button names Windows on Windows and Microsoft elsewhere" {
+    for windows in [true, false] {
+        let s = signed_out()
+        s.signin.windows = windows
+        s.signin.setup = true
+        let scene = ui.Scene.open<Msg>(4096u64, 1000.0, 700.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+        assert scene.rect_of(signin_panel_id().child("btn-signin")).is_some()
+        // Nothing of the app shows behind it
+        assert scene.rect_of(ui.key("root")).is_none()
+    }
+}
+
+test "sad: signing in without a valid app ID explains the setup and starts nothing" {
+    let s = signed_out()
+    sign(mut s, .Start)
+    assert !s.signin.busy && s.signin.setup && s.signin.error.contains("client") && s.pending_effects.is_empty()
+    sign(mut s, .ClientIdChanged { text: " $APP_ID " })
+    sign(mut s, .Start)
+    assert s.signin.busy && s.signin.error.is_empty() && s.signin.config.client_id == APP_ID
+    assert s.pending_effects == [BackendEffect.SaveSettings, BackendEffect.StartSignIn]
+    // A second click while busy does nothing
+    sign(mut s, .Start)
+    assert s.pending_effects.len() == 2u64
+}
+
+test "happy: signing out forgets the account but keeps preferences" {
+    let db = bloodyteams.mock.MockTeamsDb.seeded()
+    let s = signed_out()
+    s.signin.open = false
+    s.me = db.me
+    s.users = db.users
+    s.chat_draft = "secret"
+    s.vim.enabled = true
+    s.signin.config.client_id = APP_ID
+    s.signin.tokens = .Some(bloodyteams.signin.Tokens { access: "a", refresh: "r" })
+    sign(mut s, .SignOut)
+    assert s.signin.open && s.signin.tokens.is_none() && s.chat_draft.is_empty() && s.me.id.is_empty() && s.users.is_empty()
+    assert s.client.bearer_token == "signed-out" && s.vim.enabled && s.signin.config.client_id == APP_ID
+    assert s.pending_effects == [BackendEffect.StopSignIn]
+}
+
+/// Waits up to 10 seconds for the next answer.
+priv fn wait_reply(shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) -> Option<bloodyteams.signin.SignInReply> needs { std.sys.Clock } {
+    for _ in 0..1000u64 {
+        let got = std.sync.Shared.with_mutex(shared, { mut b => std.mem.take(mut b.replies) })
+        for r in got { return .Some(r.clone()) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    .None
+}
+
+/// Does what the browser does: opens the page and follows it back to the app.
+priv fn act_as_browser(url: str) -> str needs { http.Client } {
+    let page: Option<http.ClientResponse> = try http.Client.execute(http.ClientRequest.get(url))
+    let .Some(p) = page else { return "" }
+    let back = (p.header("location") ?? "").replace("localhost", "127.0.0.1")
+    // Something else on the computer guessing at the address changes nothing
+    let base = back.split("?")[0].clone()
+    let _: Option<http.ClientResponse> = try http.Client.execute(http.ClientRequest.get("$base?code=stolen&state=guess"))
+    let done: Option<http.ClientResponse> = try http.Client.execute(http.ClientRequest.get(back))
+    let .Some(d) = done else { return "" }
+    d.text() ?? ""
+}
+
+test "e2e: signs in through the browser, renews the token, uses Graph for reactions, and signs out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let shared = std.sync.Shared.new_mutex<bloodyteams.signin.SignInBox>(bloodyteams.signin.SignInBox {})
+        defer std.sync.Shared.release_mutex(move shared)
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { tls.Unaudited } {
+            provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                scope {
+                    let srv = fork {
+                        let db_srv = db.share()
+                        defer std.sync.Shared.release_mutex(move db_srv)
+                        let stop_srv = stop.share()
+                        defer std.sync.Shared.release_atomic(move stop_srv)
+                        let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+                    }
+                    let worker = fork {
+                        let mine = shared.share()
+                        defer std.sync.Shared.release_mutex(move mine)
+                        bloodyteams.signin.run_worker(mine)
+                    }
+                    defer {
+                        std.sync.Shared.with_mutex(shared, { mut b => b.quit = true })
+                        let _ = std.tasks.Task.join_ok(move worker)
+                        stop.with({ a => a.store(true, .Release) })
+                        let _ = std.tasks.Task.join_ok(move srv)
+                    }
+
+                    let s = signed_out()
+                    s.signin.config = bloodyteams.signin.SignInConfig { client_id: APP_ID, login_base: base_url.clone(), graph_base: base_url.clone() }
+
+                    // Cancelling frees the worker for the next try
+                    sign(mut s, .Start)
+                    s.flush_signin_effects(shared)
+                    assert wait_reply(shared) is .Some(.OpenBrowser { .. })
+                    sign(mut s, .Cancel)
+                    s.flush_signin_effects(shared)
+                    assert !s.signin.busy
+
+                    s.pending_effects.clear()
+                    sign(mut s, .Start)
+                    s.flush_signin_effects(shared)
+                    let .Some(.OpenBrowser { url }) = wait_reply(shared) else { assert false; return }
+                    assert act_as_browser(url).contains("signed in")
+                    let .Some(.Done { tokens }) = wait_reply(shared) else { assert false; return }
+                    assert tokens.access.starts_with("access-") && tokens.refresh.starts_with("refresh-")
+
+                    // The window takes the answer and leaves the sign-in screen.
+                    let given = tokens.clone()
+                    std.sync.Shared.with_mutex(shared, { mut b => b.replies.push(.Done { tokens: given.clone() }) })
+                    assert s.poll_signin(shared)
+                    assert !s.signin.open && s.client.graph_only && s.client.endpoints.graph_base == base_url
+                    assert s.me.id == "u-alex" && s.error_banner.is_empty()
+                    assert std.sync.Shared.with_mutex(db, { mut st => for l in st.request_log { if l.contains("getPresencesByUserId") { break true } } else { false } })
+
+                    // Reactions and status go through Graph
+                    let post = s.all_posts[0].clone()
+                    s.pending_effects.clear()
+                    s.pending_effects.push(.ToggleReaction { channel_id: post.channel_id.clone(), post_id: post.id.clone(), key: "rocket", add: true })
+                    s.pending_effects.push(.SetPresence { status: .Busy })
+                    s.flush_api_effects()
+                    assert s.error_banner.is_empty() && s.me.presence == .Busy
+                    assert std.sync.Shared.with_mutex(db, { mut st => for l in st.request_log { if l.ends_with("/setReaction") { break true } } else { false } })
+                    assert std.sync.Shared.with_mutex(db, { mut st => for l in st.request_log { if l.contains("chatsvc") { break false } } else { true } })
+
+                    // Close to expiry the token is swapped without disturbing the screen
+                    s.chat_draft = "half a message"
+                    s.signin.renew_at = 0i64
+                    let _ = s.poll_signin(shared)
+                    assert s.signin.renewing
+                    for _ in 0..500u64 {
+                        if s.poll_signin(shared) { break }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                    }
+                    assert !s.signin.renewing && s.client.bearer_token.starts_with("access-") && s.client.bearer_token != tokens.access
+                    assert s.chat_draft == "half a message" && !s.signin.open
+
+                    // A refused renewal is reported and keeps the draft
+                    std.sync.Shared.with_mutex(db, { mut st => st.refresh_token = "revoked" })
+                    s.signin.renew_at = 0i64
+                    let _ = s.poll_signin(shared)
+                    for _ in 0..500u64 {
+                        if s.poll_signin(shared) { break }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                    }
+                    assert s.error_banner.contains("expired") && s.chat_draft == "half a message"
+
+                    // The sample company runs without an account
+                    sign(mut s, .SignOut)
+                    sign(mut s, .Sample)
+                    s.flush_signin_effects(shared)
+                    let .Some(.SampleReady { url: sample }) = wait_reply(shared) else { assert false; return }
+                    let sample_client = bloodyteams.api.TeamsClient.for_mock(sample, "bloodyteams-mock-token")
+                    assert sample_client.fetch_me()?.id == "u-alex"
+                }
+            }
+        }
+    }
+}

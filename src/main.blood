@@ -6,7 +6,9 @@ namespace bloodyteams
 pub struct LaunchConfig {
     pub show_version: bool = false
     pub show_help: bool = false
-    pub use_embedded_mock: bool = true
+    pub use_embedded_mock: bool = false
+    pub client_id: str = ""
+    pub tenant: str = ""
     pub server_url: str = ""
     pub bearer_token: str = "bloodyteams-mock-token"
     pub parse_error: Option<str> = .None
@@ -24,7 +26,10 @@ USAGE:
   bloodyteams [OPTIONS]
 
 OPTIONS:
-  --mock               Run with a built-in mock server and a large sample company (default)
+  (no options)         Show the sign-in screen
+  --mock               Go straight to a large sample company, without signing in
+  --client-id <ID>     Application (client) ID to sign in through
+  --tenant <NAME>      Directory ID or domain to sign in to
   --server <URL>       Connect to a Teams or local mock API base URL
   --token <TOKEN>      Bearer token used for API authentication
   --version, -V        Print version information and exit
@@ -61,6 +66,14 @@ pub fn parse_args(args: Vec<str>) -> LaunchConfig {
                 cfg.use_embedded_mock = false
                 cfg.server_url = args[i].trim().clone()
             }
+            "--client-id" | "--tenant" => {
+                if i + 1 >= n || args[i + 1].trim().is_empty() {
+                    cfg.parse_error = .Some("$a requires a value")
+                    return cfg
+                }
+                i += 1
+                if a == "--tenant" { cfg.tenant = args[i].trim().clone() } else { cfg.client_id = args[i].trim().clone() }
+            }
             "--token" => {
                 if i + 1 >= n || args[i + 1].trim().is_empty() {
                     cfg.parse_error = .Some("--token requires a token argument")
@@ -83,16 +96,26 @@ pub fn parse_args(args: Vec<str>) -> LaunchConfig {
 priv const CHAT_POLL_NS: u64 = 3_000_000_000u64
 
 /// Launches the native GPU desktop window wired to `TeamsClient`.
-priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
+priv fn run_desktop_window(cfg: LaunchConfig, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) -> u8 needs {
     std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, http.Client
 } {
-    let client = bloodyteams.api.TeamsClient.for_mock(base_url, token)
+    let client = bloodyteams.api.TeamsClient.for_mock(if cfg.server_url.is_empty() { "http://127.0.0.1:1" } else { cfg.server_url }, cfg.bearer_token)
     let state = bloodyteams.ui.AppState.new(move client)
-    state.start_sync()
+    state.signin.windows = std.os.windows()
+    if std.sys.Env.var_non_empty("SystemRoot") is .Some(root) { state.signin.config.windows_root = root.clone() }
     state.calendar.now = bloodyteams.ui.local_now()
     let prefs_path = bloodyteams.settings.settings_path()
     if prefs_path is .Some(p) {
         state.apply_settings(bloodyteams.settings.load_settings(p))
+    }
+    if !cfg.client_id.is_empty() { state.signin.config.client_id = cfg.client_id.clone() }
+    if !cfg.tenant.is_empty() { state.signin.config.tenant = cfg.tenant.clone() }
+    if !cfg.server_url.is_empty() {
+        state.start_sync()
+    } else {
+        state.signin.open = true
+        state.signin.setup = state.signin.config.client_id.is_empty()
+        if cfg.use_embedded_mock { bloodyteams.ui.update_signin(mut state, .Sample) }
     }
 
     let sh = ui.Window.open(1280.0, 820.0, "BloodyTeams", .Dark, ui.SurfaceMode.Standard {})
@@ -117,13 +140,15 @@ priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
         let alive = sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
         if !alive { break }
+        if state.poll_signin(shared) { scene.invalidate() }
         if !state.pending_effects.is_empty() {
+            state.flush_signin_effects(shared)
             state.flush_api_effects()
             state.flush_p2p_effects()
             state.flush_settings_effects(prefs_path.clone())
             state.flush_link_effects()
             scene.invalidate()
-        } else if std.perf.now_ns() >= next_poll {
+        } else if !state.signin.open && std.perf.now_ns() >= next_poll {
             let with_lists = polls % 5u64 == 0u64
             if state.poll_chats(with_lists) { scene.invalidate() }
             let now = bloodyteams.ui.local_now()
@@ -134,7 +159,7 @@ priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
             if with_lists && state.view == .Calendar { state.pending_effects.push(.LoadCalendar) }
             polls += 1u64
             next_poll = std.perf.now_ns() + CHAT_POLL_NS
-        } else if state.is_syncing() && !active {
+        } else if !state.signin.open && state.is_syncing() && !active {
             // Load the rest of the workspace between frames, a few milliseconds at a time
             let until = std.perf.now_ns() + 8_000_000u64
             loop {
@@ -164,35 +189,19 @@ pub fn main() -> u8 {
             return 2u8
         }
 
-        if cfg.use_embedded_mock {
-            let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.enterprise())
-            defer std.sync.Shared.release_mutex(move db)
-            let stop = std.sync.Shared.new_atomic<bool>(false)
-            defer std.sync.Shared.release_atomic(move stop)
-
-            let bound = try bloodyteams.mock.bind_local_mock()
-            let .Ok((listener, _port, base_url)) = bound else {
-                std.sys.Stdio.eprintln("bloodyteams: failed to start local mock server")
-                return 1u8
+        let shared = std.sync.Shared.new_mutex<bloodyteams.signin.SignInBox>(bloodyteams.signin.SignInBox {})
+        defer std.sync.Shared.release_mutex(move shared)
+        scope {
+            let worker = fork {
+                let mine = shared.share()
+                defer std.sync.Shared.release_mutex(move mine)
+                bloodyteams.signin.run_worker(mine)
             }
-            defer std.sys.Net.close_quiet(move listener)
-
-            scope {
-                let srv = fork {
-                    let db_srv = db.share()
-                    defer std.sync.Shared.release_mutex(move db_srv)
-                    let stop_srv = stop.share()
-                    defer std.sync.Shared.release_atomic(move stop_srv)
-                    let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
-                }
-                defer {
-                    stop.with({ a => a.store(true, .Release) })
-                    let _ = std.tasks.Task.join_ok(move srv)
-                }
-                run_desktop_window(base_url, cfg.bearer_token)
+            defer {
+                std.sync.Shared.with_mutex(shared, { mut b => b.quit = true })
+                let _ = std.tasks.Task.join_ok(move worker)
             }
-        } else {
-            run_desktop_window(cfg.server_url, cfg.bearer_token)
+            run_desktop_window(cfg, shared)
         }
     }
 }

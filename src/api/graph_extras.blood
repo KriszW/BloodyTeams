@@ -1,0 +1,68 @@
+/// Graph's own routes for reactions and presence, used when signed in with a Graph token.
+namespace bloodyteams.api
+
+@derive(std.Json)
+pub struct GraphReactionPayload {
+    @std.Json(rename: "reactionType") pub reaction: str
+}
+
+@derive(std.Json)
+pub struct GraphPresenceQuery {
+    pub ids: Vec<str>
+}
+
+@derive(std.Json)
+pub struct GraphPresenceDto {
+    pub id: str
+    pub availability: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphPresenceListDto {
+    pub value: Vec<GraphPresenceDto> = []
+}
+
+@derive(std.Json)
+pub struct PreferredPresencePayload {
+    pub availability: str
+    pub activity: str
+}
+
+/// Most people Graph reports on at once.
+priv const PRESENCE_BATCH: u64 = 650u64
+
+/// Adds or removes a reaction on a channel post, or on a chat message when `team_id` is empty.
+pub fn TeamsClient.set_graph_reaction(c: TeamsClient, team_id: str, conv_id: str, msg_id: str, key: str, add: bool) needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(conv_id) || !bloodyteams.model.is_valid_entity_id(msg_id) { fail ApiError.Validation { detail: "invalid conversation or message id" } }
+    let list = bloodyteams.model.emotes()
+    let .Some(at) = bloodyteams.model.emote_index(list, key) else { fail ApiError.Validation { detail: "unknown reaction" } }
+    let conv = encode_path_segment(conv_id)
+    let place = if team_id.is_empty() { "chats/$conv" } else { "teams/${encode_path_segment(team_id)}/channels/$conv" }
+    let action = if add { "setReaction" } else { "unsetReaction" }
+    let url = "${c.endpoints.graph_base}/v1.0/$place/messages/${encode_path_segment(msg_id)}/$action"
+    let req = c.auth_headers(http.ClientRequest.post(url).with_json(GraphReactionPayload { reaction: list[at].glyph.clone() }))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}
+
+pub fn TeamsClient.fetch_graph_presence(c: TeamsClient, user_ids: Vec<str>) -> Vec<(str, bloodyteams.model.PresenceStatus)> needs { http.Client } fails { ApiError } {
+    let ids: Vec<str> = []
+    for id in user_ids {
+        if ids.len() < PRESENCE_BATCH { ids.push(id.clone()) }
+    }
+    let req = c.auth_headers(http.ClientRequest.post("${c.endpoints.graph_base}/v1.0/communications/getPresencesByUserId").with_json(GraphPresenceQuery { ids }))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphPresenceListDto>() catch { _ => fail ApiError.Decode { detail: "invalid presence json" } }
+    let out: Vec<(str, bloodyteams.model.PresenceStatus)> = []
+    for p in dto.value { out.push((p.id.clone(), bloodyteams.model.PresenceStatus.parse(p.availability))) }
+    out
+}
+
+pub fn TeamsClient.set_graph_presence(c: TeamsClient, status: bloodyteams.model.PresenceStatus) needs { http.Client } fails { ApiError } {
+    let availability = status.as_api_str()
+    let activity = if status == .Offline { "OffWork" } else { availability.clone() }
+    let req = c.auth_headers(http.ClientRequest.post("${c.endpoints.graph_base}/v1.0/me/presence/setUserPreferredPresence").with_json(PreferredPresencePayload { availability, activity }))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}

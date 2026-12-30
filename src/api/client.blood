@@ -473,6 +473,16 @@ pub struct TeamsClient {
     pub endpoints: ServiceEndpoints
     pub bearer_token: str
     pub me_id: str = ""
+    /// Signed in with a Graph token, which Teams' own reaction and presence services don't accept.
+    /// Graph's routes for the same things are used instead.
+    pub graph_only: bool = false
+}
+
+/// Client for Microsoft's cloud, with a token from signing in.
+pub fn TeamsClient.signed_in(graph_base: str, token: str) -> TeamsClient {
+    let endpoints = ServiceEndpoints.commercial("")
+    endpoints.graph_base = strip_trailing_slash(graph_base)
+    TeamsClient { endpoints, bearer_token: token.clone(), graph_only: true }
 }
 
 /// Constructs a client targeting a local mock server.
@@ -820,6 +830,7 @@ pub fn TeamsClient.fetch_presence(
     user_ids: Vec<str>,
 ) -> Vec<(str, bloodyteams.model.PresenceStatus)> needs { http.Client } fails { ApiError } {
     if user_ids.is_empty() { return [] }
+    if c.graph_only { return c.fetch_graph_presence(user_ids)? }
     let items: Vec<PresenceQueryItemDto> = []
     for uid in user_ids {
         let mri = if uid.starts_with("8:") { uid.clone() } else { "8:orgid:$uid" }
@@ -850,6 +861,7 @@ pub fn TeamsClient.set_my_presence(
     c: TeamsClient,
     status: bloodyteams.model.PresenceStatus,
 ) needs { http.Client } fails { ApiError } {
+    if c.graph_only { return c.set_graph_presence(status)? }
     let payload = ForceAvailabilityPayload { availability: status.as_api_str() }
     let req = c.auth_headers(http.ClientRequest.put(c.endpoints.presence_self_url()).with_json(payload))?
     let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }

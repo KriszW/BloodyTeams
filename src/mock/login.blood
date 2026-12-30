@@ -1,0 +1,92 @@
+/// The mock's sign-in pages, plus Graph's reaction calls. PKCE and one-time codes are enforced like Microsoft does.
+namespace bloodyteams.mock
+
+/// A code handed to the browser and not yet used.
+@derive(Eq, Show)
+pub struct MockLogin {
+    pub code: str
+    pub challenge: str
+    pub redirect: str
+    pub client_id: str
+}
+
+@derive(std.Json)
+struct MockTokenDto {
+    access_token: str
+    refresh_token: str
+    expires_in: i64 = 3600i64
+}
+
+@derive(std.Json)
+struct MockLoginErrorDto {
+    error: str
+    error_description: str
+}
+
+/// Signs the user in at once and sends the browser back with a code.
+pub fn MockTeamsDb.mock_authorize(mut db: MockTeamsDb, query: str) -> http.Response {
+    let redirect = bloodyteams.signin.query_param(query, "redirect_uri")
+    let state = bloodyteams.signin.query_param(query, "state")
+    let challenge = bloodyteams.signin.query_param(query, "code_challenge")
+    if !redirect.starts_with("http://localhost:") || challenge.is_empty() || bloodyteams.signin.query_param(query, "code_challenge_method") != "S256" {
+        return http.Response.error_json(400u16, "invalid_request", "bad authorize request")
+    }
+    db.next_id += 1
+    let code = "code-${db.next_id}"
+    db.logins.push(MockLogin { code: code.clone(), challenge, redirect: redirect.clone(), client_id: bloodyteams.signin.query_param(query, "client_id") })
+    http.Response.empty(302u16).with_header("location", "$redirect/?code=$code&state=$state")
+}
+
+/// Trades a code or refresh token for tokens. Each works once.
+pub fn MockTeamsDb.mock_token(mut db: MockTeamsDb, form: str) -> http.Response {
+    let ok = false
+    if bloodyteams.signin.query_param(form, "grant_type") == "refresh_token" {
+        ok = !db.refresh_token.is_empty() && bloodyteams.signin.query_param(form, "refresh_token") == db.refresh_token
+    } else {
+        let logins = std.mem.take(mut db.logins)
+        for l in logins {
+            if l.code == bloodyteams.signin.query_param(form, "code") {
+                ok = l.challenge == bloodyteams.signin.challenge_of(bloodyteams.signin.query_param(form, "code_verifier"))
+                    && l.redirect == bloodyteams.signin.query_param(form, "redirect_uri")
+                    && l.client_id == bloodyteams.signin.query_param(form, "client_id")
+            }
+        }
+    }
+    if !ok { return http.Response.json(400u16, MockLoginErrorDto { error: "invalid_grant", error_description: "AADSTS70008: The code or token has expired." }) }
+    db.next_id += 1
+    db.refresh_token = "refresh-${db.next_id}"
+    // From here on only the new token works
+    db.expected_token = "access-${db.next_id}"
+    http.Response.json(200u16, MockTokenDto { access_token: "access-${db.next_id}", refresh_token: db.refresh_token.clone() })
+}
+
+/// Sets or clears the user's reaction on a post or chat message.
+pub fn MockTeamsDb.graph_react(mut db: MockTeamsDb, conv_id: str, msg_id: str, body: str, add: bool) -> http.Response {
+    let decoded = try std.json.decode<bloodyteams.api.GraphReactionPayload>(body)
+    let .Ok(p) = decoded else { return http.Response.error_json(400u16, "bad_request", "invalid reaction") }
+    let list = bloodyteams.model.emotes()
+    let .Some(at) = bloodyteams.model.emote_index(list, p.reaction) else { return http.Response.error_json(400u16, "bad_request", "unknown reaction") }
+    let key = list[at].key.clone()
+    let me = db.me.id.clone()
+    for i in 0..db.posts.len() {
+        if db.posts[i].channel_id != conv_id || db.posts[i].id != msg_id { continue }
+        if reacted(db.posts[i].reactions, key) != add { let _ = bloodyteams.model.toggle_reaction_list(mut db.posts[i].reactions, key, me) }
+        return http.Response.empty(204u16)
+    }
+    for i in 0..db.chats.len() {
+        if db.chats[i].id != conv_id { continue }
+        for j in 0..db.chats[i].messages.len() {
+            if db.chats[i].messages[j].id != msg_id { continue }
+            if reacted(db.chats[i].messages[j].reactions, key) != add { let _ = bloodyteams.model.toggle_reaction_list(mut db.chats[i].messages[j].reactions, key, me) }
+            return http.Response.empty(204u16)
+        }
+    }
+    http.Response.error_json(404u16, "not_found", "message not found")
+}
+
+priv fn reacted(list: Vec<bloodyteams.model.Reaction>, key: str) -> bool {
+    for r in list {
+        if r.key == key { return r.reacted_by_me }
+    }
+    false
+}

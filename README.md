@@ -1,16 +1,18 @@
 # BloodyTeams
 
-A fast, native **Microsoft Teams** desktop client written in **Blood**, built from our own protocol and systems research. It features a **red-black obsidian & crimson theme** and a **Discord-inspired layout** where Teams act as servers, sub-teams act as channels, and channel posts behave like structured posts with subjects, importance badges, reactions, and threaded replies.
+A fast, native **Microsoft Teams** desktop client written in **Blood**, built from our own protocol and systems research. It features a **red-black obsidian & crimson theme** and a **Discord-inspired layout**: teams in a rail on the left, their channels next to it, and channel posts with subjects, importance badges, reactions, and threaded replies.
 
 ## Highlights
 
 - **Native GPU Desktop UI (`pkg/ui`)**: Renders natively on **macOS** (Metal + AppKit), **Windows** (Direct3D 12 + DirectWrite + Win32, zero external DLLs), and **Linux** (Vulkan/wgpu + Wayland/X11 + FreeType/HarfBuzz).
 - **Red-Black Crimson Design System**: High-contrast obsidian backgrounds (`#09090B` / `#0F0E11` / `#141216`) paired with crisp crimson accents (`#DC2626` / `#EF4444` / `#991B1B`).
-- **Discord-Style Layout with True Post Semantics**:
-  - **Left Server Rail**: Teams rendered as server icons with initials, active crimson indicators, and unread badges.
-  - **Channel Sidebar**: Sub-teams/channels (`#` standard, `🔒` private, `↗` shared) + bottom presence selector.
-  - **Post Feed**: Top-level Posts with bold Subject titles, High/Urgent importance pills, formatted Markdown/Teams HTML content, interactive reaction pills, attachment chips, and dedicated New Post Composer (Subject + Body + Importance).
-  - **Thread Drawer**: Collapsible right drawer displaying the parent post, chronological replies, and a dedicated Reply Composer.
+- **Team rail, channels and posts**:
+  - **Rail**: Chat, Calendar, every team with its initials, the keyboard shortcuts and Settings.
+  - **Channel sidebar**: channels with Teams' own standard, private and shared icons, plus your status.
+  - **Post feed**: subjects, importance, formatted text, emotes, reactions, attachments, and the latest reply under each post. Opening a post shows the whole thread.
+- **Chats**: one-to-one and group chats with emotes and reactions. Peer-to-peer file sending is only available here, in one-to-one chats.
+- **Calendar**: your week with overlapping meetings side by side, meeting details with **Join**, **Accept**, **Maybe** and **Decline**, and a form for new Teams meetings. **Join** opens the meeting in your browser or the Teams app. BloodyTeams doesn't make calls itself.
+- **Sign-in**: uses your Windows account on Windows, and your browser elsewhere. See [Signing in](#signing-in).
 - **Researched Teams Protocol Stack & Pure-Blood SQLite Cache**:
   - Typed HTTP client targeting Microsoft Graph v1.0, Authz (`regionGtms`), `chatsvc` reactions/emotions, Presence v1, and Trouter WebSocket wire framing.
   - Pure-Blood SQLite 3 offline cache (`pkg/sql` + `pkg/sql/sqlite`) with forward-only schema migrations.
@@ -20,9 +22,9 @@ A fast, native **Microsoft Teams** desktop client written in **Blood**, built fr
 
 See [docs/PREVIEW_RESEARCH.md](docs/PREVIEW_RESEARCH.md) for our technical investigation, architecture trade-offs, and algorithm analysis.
 
-1. **Modal Vim Motions & Shortcuts (`src/vim/`)**:
+1. **Modal Vim Motions & Shortcuts (`src/vim/`)**, off until you turn them on in Settings:
    - `Normal`, `Insert`, `Command`, `Search`, and `Visual` modes with strict input isolation.
-   - Spatial pane navigation (`h`/`l`), count prefixes (`3j`, `5k`, `2G`), two-key chords (`gg`, `yy`, `[c`/`]c`, `[t`/`]t`, `[u`/`]u`), ex-commands (`:team`, `:ch`, `:post`, `:search`, `:status`, `:p2p`, `:help`, `:q`), and desktop shortcuts (`Ctrl+K`, `Ctrl+P`, `?`).
+   - Spatial pane navigation (`h`/`l`), count prefixes (`3j`, `5k`, `2G`), two-key chords (`gg`, `yy`, `[c`/`]c`, `[t`/`]t`, `[u`/`]u`), ex-commands (`:team`, `:ch`, `:post`, `:search`, `:status`, `:dm`, `:cal`, `:help`, `:q`), and desktop shortcuts (`Ctrl+K`, `Ctrl+,`).
 2. **Cross-Platform P2P File Sharing (`src/p2p/`)**:
    - Pure-Blood cross-platform TCP + UDP (`std.sys.Net`) `BTP2` framed protocol with explicit Offer/Accept/Reject handshakes, strict filename path-traversal sanitization, 32 KiB chunking, per-chunk + whole-file hardware-accelerated SHA-256 verification, and UDP LAN peer discovery beacons.
 3. **Fast Universal Fuzzy Search (`src/search/`)**:
@@ -55,16 +57,34 @@ blood test
 # 4. Build native binary
 blood build -o dist/bloodyteams
 
-# 5. Launch against the built-in local Mock Teams HTTP server
+# 5. Launch, and sign in
+./dist/bloodyteams
+
+# Or go straight to a large sample company, with no account
 ./dist/bloodyteams --mock
 
 # Or connect to a custom endpoint & bearer token
 ./dist/bloodyteams --server http://127.0.0.1:8080 --token "$MY_TOKEN"
 ```
 
+## Signing in
+
+BloodyTeams signs in through an app registration in your own Microsoft Entra directory. Someone with permission to register apps does this once:
+
+1. In the [Entra admin center](https://entra.microsoft.com), open **App registrations** and choose **New registration**.
+2. Under **Authentication**, add the **Mobile and desktop applications** platform with these redirect addresses:
+   - `http://localhost`
+   - `ms-appx-web://microsoft.aad.brokerplugin/<application (client) ID>`, which Windows sign-in needs
+3. On the same page, turn on **Allow public client flows**. No client secret is needed.
+4. Under **API permissions**, add these delegated Microsoft Graph permissions: `User.Read`, `Team.ReadBasic.All`, `Channel.ReadBasic.All`, `ChannelMessage.Read.All`, `ChannelMessage.Send`, `ChannelMessage.ReadWrite`, `Chat.ReadWrite`, `Calendars.ReadWrite`, `Presence.Read.All` and `Presence.ReadWrite`. An administrator has to approve `ChannelMessage.Read.All`.
+
+Then start BloodyTeams, choose **Set up**, and enter the application (client) ID. Enter the directory too if the registration only allows accounts from one organization. Both values are saved for next time, and can also be passed as `--client-id` and `--tenant`.
+
+On Windows, **Sign in with Windows** first asks Windows for a token for the work account you're signed in with. If Windows needs to check with you, for example for a first approval, your browser opens instead. Tokens are kept in memory only, so you sign in again after closing the app.
+
 ## Testing Strategy
 
-- **Unit Tests (Happy / Sad / Bad paths)**: `src/model/model_tests.blood`, `src/api/api_tests.blood`, `src/cache/cache_tests.blood`, `src/vim/vim_tests.blood`, `src/search/search_tests.blood`, `src/p2p/p2p_tests.blood`, `src/ui/ui_tests.blood`, `src/main_tests.blood`.
+- **Unit Tests (Happy / Sad / Bad paths)**: `src/model/model_tests.blood`, `src/api/api_tests.blood`, `src/cache/cache_tests.blood`, `src/vim/vim_tests.blood`, `src/search/search_tests.blood`, `src/p2p/p2p_tests.blood`, `src/ui/ui_tests.blood`, `src/ui/calendar_tests.blood`, `src/signin/signin_tests.blood`, `src/ui/signin_tests.blood`, `src/main_tests.blood`.
 - **Property-Based Verification (`pkg/verify`)**: Proves zero false negatives in the 3-tier hybrid fuzzy search index.
 - **Live Loopback TCP Tests**: Exercises both the local Mock Teams HTTP server (`src/mock/mock_tests.blood`) and multi-chunk SHA-256 verified P2P file transfers (`src/p2p/p2p_tests.blood`).
 - **Real UI-Click E2E Tests (`src/e2e_tests.blood`)**: Boots the live local Mock Teams HTTP server on `127.0.0.1`, renders the real `pkg/ui` native UI headlessly (`ui.Scene` + `ui.Window.headless`), looks up real laid-out widget bounding boxes (`scene.rect_of(id)`), synthesizes real pointer clicks and keystrokes at widget coordinates, audits layout integrity via `ui.lint_layout`, and verifies real HTTP requests received by the Mock Teams API.

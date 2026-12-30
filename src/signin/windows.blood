@@ -1,0 +1,73 @@
+/// Signing in with the account that's signed in to Windows, without a password or a browser.
+/// Windows hands out tokens through its Web Account Manager, reached here through PowerShell.
+namespace bloodyteams.signin
+
+/// Asks Windows for a token silently. The ID and directory must have passed `SignInConfig.problem`.
+pub fn windows_script(cfg: SignInConfig) -> str {
+    let id = cfg.client_id.trim()
+    let dir = cfg.directory()
+    // Double quotes are left out so that no quoting is needed on the command line
+    """
+$$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $$null = [Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager, Windows.Security.Authentication.Web.Core, ContentType = WindowsRuntime]
+  $$null = [Windows.Security.Authentication.Web.Core.WebTokenRequest, Windows.Security.Authentication.Web.Core, ContentType = WindowsRuntime]
+  $$null = [Windows.Security.Credentials.WebAccountProvider, Windows.Security.Credentials, ContentType = WindowsRuntime]
+  $$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $$_.Name -eq 'AsTask' -and $$_.IsGenericMethod -and $$_.GetParameters().Count -eq 1 -and $$_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation*1' })[0]
+  function Wait-For($$op, $$type) {
+    $$task = $$asTask.MakeGenericMethod($$type).Invoke($$null, @($$op))
+    if (-not $$task.Wait(10000)) { throw 'timed out' }
+    $$task.Result
+  }
+  $$manager = [Windows.Security.Authentication.Web.Core.WebAuthenticationCoreManager]
+  $$provider = Wait-For ($$manager::FindAccountProviderAsync('https://login.microsoft.com', 'organizations')) ([Windows.Security.Credentials.WebAccountProvider])
+  if ($$null -eq $$provider) { [Console]::Out.Write('BT-NO NoProvider'); exit 0 }
+  $$request = [Windows.Security.Authentication.Web.Core.WebTokenRequest]::new($$provider, '$SCOPES', '$id')
+  $$request.Properties.Add('wam_compat', '2.0')
+  $$request.Properties.Add('authority', 'https://login.microsoftonline.com/$dir')
+  $$answer = Wait-For ($$manager::GetTokenSilentlyAsync($$request)) ([Windows.Security.Authentication.Web.Core.WebTokenRequestResult])
+  if ($$answer.ResponseStatus -eq 'Success') { [Console]::Out.Write('BT-OK ' + $$answer.ResponseData[0].Token) }
+  else { [Console]::Out.Write('BT-NO ' + $$answer.ResponseStatus) }
+} catch { [Console]::Out.Write('BT-ERR ' + $$_.Exception.Message) }
+"""
+}
+
+/// The token in the script's output, or `.None` when Windows wouldn't give one.
+pub fn read_windows_answer(out: str) -> Option<Tokens> {
+    let t = out.trim()
+    if !t.starts_with("BT-OK ") { return .None }
+    let access = t[6..t.len()].trim().clone()
+    if access.len() < 20 { return .None }
+    for i in 0..access.len() {
+        let b = access.byte(i)
+        if b <= ' ' || b >= 127u8 { return .None }
+    }
+    // Windows doesn't say how long it lasts. Asking again early is cheap, because it keeps a cache.
+    .Some(Tokens { access, expires_in: 1800i64, from_windows: true })
+}
+
+/// Full path, so a program of the same name in another folder is never run instead.
+priv fn system_program(cfg: SignInConfig, rest: str) -> str { "${cfg.windows_root}\\System32\\$rest" }
+
+pub fn windows_silent(cfg: SignInConfig) -> Option<Tokens> needs { std.sys.Process } {
+    if !std.os.windows() || !cfg.problem().is_empty() { return .None }
+    let cmd = std.sys.command(system_program(cfg, "WindowsPowerShell\\v1.0\\powershell.exe"))
+    for a in ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", windows_script(cfg)] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(out) = done else { return .None }
+    read_windows_answer(out.stdout)
+}
+
+/// Work account signed in to Windows, to preselect in the browser, or empty.
+pub fn windows_account(cfg: SignInConfig) -> str needs { std.sys.Process } {
+    if !std.os.windows() { return "" }
+    let cmd = std.sys.command(system_program(cfg, "whoami.exe"))
+    std.sys.arg(mut cmd, "/upn")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let .Some(out) = done else { return "" }
+    let name = out.stdout.trim().clone()
+    if out.status == (std.sys.Exit.Code { code: 0u8 }) && bloodyteams.model.is_email(name) { name } else { "" }
+}

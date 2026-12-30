@@ -1,0 +1,214 @@
+/// Sign-in screen state, and what the window does with the sign-in worker's answers.
+namespace bloodyteams.ui
+
+pub struct SignInState {
+    /// The sign-in screen covers the app.
+    pub open: bool = false
+    pub busy: bool = false
+    pub error: str = ""
+    /// Shows the app registration fields.
+    pub setup: bool = false
+    pub config: bloodyteams.signin.SignInConfig = bloodyteams.signin.SignInConfig {}
+    /// Sign-in page, once the browser was asked to open it.
+    pub browser_url: str = ""
+    /// Offers the Windows account rather than the browser.
+    pub windows: bool = false
+    pub tokens: Option<bloodyteams.signin.Tokens> = .None
+    /// Wall-clock time to renew the tokens at.
+    pub renew_at: i64 = 0i64
+    pub renewing: bool = false
+}
+
+@derive(Eq, Show)
+pub enum SignInMsg {
+    Start
+    Cancel
+    OpenBrowserAgain
+    Sample
+    ToggleSetup
+    ClientIdChanged { text: str }
+    TenantChanged { text: str }
+    SignOut
+}
+
+
+pub fn signin_panel_id() -> ui.Id { ui.key("signin").child("signin-panel") }
+
+/// Back to the sign-in screen, forgetting everything about the account.
+priv fn sign_out(mut s: AppState) {
+    let fresh = AppState.new(bloodyteams.api.TeamsClient.for_mock("http://127.0.0.1:1", "signed-out"))
+    fresh.art = s.art.clone()
+    fresh.vim.enabled = s.vim.enabled
+    fresh.calendar.now = s.calendar.now
+    fresh.signin.config = s.signin.config.clone()
+    fresh.signin.windows = s.signin.windows
+    fresh.signin.open = true
+    // Unsaved settings still get written
+    for e in s.pending_effects {
+        if e == .SaveSettings { fresh.pending_effects.push(.SaveSettings) }
+    }
+    fresh.pending_effects.push(.StopSignIn)
+    s = move fresh
+}
+
+pub fn update_signin(mut s: AppState, move msg: SignInMsg) {
+    match move msg {
+        .Start => {
+            if s.signin.busy { return }
+            s.signin.error = s.signin.config.problem()
+            if !s.signin.error.is_empty() {
+                s.signin.setup = true
+                return
+            }
+            s.signin.busy = true
+            s.signin.browser_url = ""
+            s.pending_effects.push(.SaveSettings)
+            s.pending_effects.push(.StartSignIn)
+        }
+        .Cancel => {
+            s.signin.busy = false
+            s.signin.browser_url = ""
+            s.pending_effects.push(.StopSignIn)
+        }
+        .OpenBrowserAgain => {
+            if !s.signin.browser_url.is_empty() { s.pending_effects.push(.OpenLink { url: s.signin.browser_url.clone() }) }
+        }
+        .Sample => {
+            if s.signin.busy { return }
+            s.signin.busy = true
+            s.signin.error = ""
+            s.pending_effects.push(.StartSample)
+        }
+        .ToggleSetup => s.signin.setup = !s.signin.setup
+        .ClientIdChanged { text } => s.signin.config.client_id = text.trim().clone()
+        .TenantChanged { text } => s.signin.config.tenant = text.trim().clone()
+        .SignOut => sign_out(mut s)
+    }
+}
+
+/// Hands queued sign-in work to the worker.
+pub fn AppState.flush_signin_effects(mut s: AppState, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) {
+    let queue = std.mem.take(mut s.pending_effects)
+    let remaining: Vec<BackendEffect> = []
+    for eff in move queue {
+        match move eff {
+            .StartSignIn => {
+                let config = s.signin.config.clone()
+                std.sync.Shared.with_mutex(shared, { mut b => b.ask(.SignIn { config: config.clone() }) })
+            }
+            .StartSample => std.sync.Shared.with_mutex(shared, { mut b => b.ask(.Sample) })
+            .StopSignIn => std.sync.Shared.with_mutex(shared, { mut b => b.stop() })
+            other => remaining.push(move other)
+        }
+    }
+    s.pending_effects = move remaining
+}
+
+/// Starts using an account or the sample company.
+priv fn enter(mut s: AppState, move client: bloodyteams.api.TeamsClient) needs { http.Client } {
+    s.client = move client
+    s.signin.open = false
+    s.signin.busy = false
+    s.signin.error = ""
+    s.signin.browser_url = ""
+    s.start_sync()
+}
+
+/// Handles the worker's answers, and asks for new tokens before the old ones run out. True if anything changed.
+pub fn AppState.poll_signin(mut s: AppState, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) -> bool needs { http.Client, std.sys.Clock } {
+    let replies = std.sync.Shared.with_mutex(shared, { mut b => std.mem.take(mut b.replies) })
+    let changed = !replies.is_empty()
+    for r in move replies {
+        match move r {
+            .OpenBrowser { url } => {
+                s.signin.browser_url = url.clone()
+                s.pending_effects.push(.OpenLink { url })
+            }
+            .SampleReady { url } => enter(mut s, bloodyteams.api.TeamsClient.for_mock(url, "bloodyteams-mock-token"))
+            .Done { tokens } => {
+                // A fifth early, so a slow connection doesn't matter
+                s.signin.renew_at = std.time.wall_ns() + tokens.expires_in * 800_000_000i64
+                s.signin.renewing = false
+                if s.signin.open {
+                    enter(mut s, bloodyteams.api.TeamsClient.signed_in(s.signin.config.graph_base, tokens.access))
+                } else {
+                    s.client.bearer_token = tokens.access.clone()
+                }
+                s.signin.tokens = .Some(tokens)
+            }
+            .Failed { why } => {
+                s.signin.busy = false
+                s.signin.browser_url = ""
+                if s.signin.open {
+                    s.signin.error = why
+                } else {
+                    // Keeps whatever was being written on screen, and tries again in a minute
+                    s.signin.renewing = false
+                    s.signin.renew_at = std.time.wall_ns() + 60_000_000_000i64
+                    show_error(mut s, "Couldn't renew your sign-in. $why")
+                }
+            }
+        }
+    }
+    if s.signin.tokens is .Some(t) && !s.signin.renewing && std.time.wall_ns() >= s.signin.renew_at {
+        let config = s.signin.config.clone()
+        let tokens = t.clone()
+        std.sync.Shared.with_mutex(shared, { mut b => b.ask(.Renew { config: config.clone(), tokens: tokens.clone() }) })
+        s.signin.renewing = true
+    }
+    changed
+}
+
+pub fn draw_signin(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    let c = crimson_colors()
+    let page = v.style(ui.Style { bg: .Some(c.rail) })
+    let field = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.field }
+    v.col("signin", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: page }) { mut v =>
+        v.col("signin-panel", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0, style: st.panel, pad: ui.Insets.all(28.0) }) { mut v =>
+            v.text("signin-title", "Sign in to BloodyTeams", st.dialog_title)
+            v.describe_heading()
+            if s.signin.busy {
+                let waiting = if !s.signin.browser_url.is_empty() {
+                    "Finish signing in in your browser. This window continues by itself."
+                } else if s.signin.windows { "Asking Windows for your account…" } else { "Starting…" }
+                v.text_box("waiting", waiting, .Fill, .Hug, st.body)
+                v.describe_live_polite()
+                v.row("busy-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    if !s.signin.browser_url.is_empty() {
+                        text_button(s, mut v, "btn-browser-again", "Open the browser again", .None, st.btn_outline, st.strong, .SignIn { msg: .OpenBrowserAgain })
+                    }
+                    text_button(s, mut v, "btn-cancel-signin", "Cancel", .None, st.btn_outline, st.strong, .SignIn { msg: .Cancel })
+                }
+                return
+            }
+            let about = if s.signin.windows {
+                "Uses the work or school account you're signed in to Windows with. If Windows needs to check with you, your browser opens."
+            } else {
+                "Your browser opens so you can sign in with your work or school account."
+            }
+            v.text_box("about", about, .Fill, .Hug, st.muted)
+            if !s.signin.error.is_empty() {
+                v.row("signin-error", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st.banner }) { mut v =>
+                    draw_icon(s, mut v, "icon", .Warning, .Red)
+                    v.text_box("text", s.signin.error, .Fill, .Hug, st.banner_text)
+                    v.describe_live_polite()
+                }
+            }
+            if s.signin.setup {
+                v.text_box("setup-help", "Someone in your organization registers this app once in the Microsoft Entra admin center, and gives you these two values.", .Fill, .Hug, st.small)
+                v.text("client-label", "Application (client) ID", st.label)
+                v.field("client-field", "1a2b3c4d-0000-0000-0000-000000000000", s.signin.config.client_id, field) { move t => Msg.SignIn { msg: .ClientIdChanged { text: move t } } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SignIn { msg: .Start })
+                v.text("tenant-label", "Directory (optional)", st.label)
+                v.field("tenant-field", "contoso.com", s.signin.config.tenant, field) { move t => Msg.SignIn { msg: .TenantChanged { text: move t } } }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SignIn { msg: .Start })
+            }
+            text_button(s, mut v, "btn-signin", if s.signin.windows { "Sign in with Windows" } else { "Sign in with Microsoft" }, .None, st.btn_primary, st.btn_primary_text, .SignIn { msg: .Start }, 40.0)
+            v.row("signin-more", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                text_button(s, mut v, "btn-sample", "Explore a sample company", .None, st.btn_outline, st.strong, .SignIn { msg: .Sample })
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                text_button(s, mut v, "btn-setup", if s.signin.setup { "Hide setup" } else { "Set up" }, .None, st.btn_outline, st.strong, .SignIn { msg: .ToggleSetup })
+            }
+        }
+    }
+}

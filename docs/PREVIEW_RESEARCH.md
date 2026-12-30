@@ -35,8 +35,8 @@ Leveraging this model, BloodyTeams implements a strict 5-mode finite state machi
   - `[u` / `]u`: previous / next unread channel
   - `yy`: yank selected post body into register
   - `+` / `L`: quick-toggle `👍` Like reaction on selected post
-- **Ex-Style Command Bar (`:`):** Power users can jump directly without touching the mouse: `:team <query>`, `:ch <query>`, `:post <subject>`, `:search <query>`, `:status <online|busy|dnd|away|offline>`, `:p2p`, `:sync`, `:help`, `:q`.
-- **Universal Desktop Shortcuts:** `Ctrl+K` (or `Cmd+K` on macOS) opens Universal Fuzzy Search from *any* mode (even `Insert`), and `Ctrl+P` toggles the P2P File Sharing drawer.
+- **Ex-Style Command Bar (`:`):** Power users can jump directly without touching the mouse: `:team <query>`, `:ch <query>`, `:post <subject>`, `:search <query>`, `:status <online|busy|dnd|away|offline>`, `:dm <name>`, `:cal`, `:sync`, `:help`, `:q`.
+- **Universal Desktop Shortcuts:** `Ctrl+K` (or `Cmd+K` on macOS) opens Universal Fuzzy Search from *any* mode (even `Insert`). Vim motions are off until turned on in Settings.
 
 ### Preview Findings & Future Directions
 - **What works exceptionally well:** Triaging a busy channel feed (`j`/`k` + `Enter` to open thread + `r` to reply + `Esc` + `+` to react) feels dramatically faster than pointer-driven Teams workflows.
@@ -75,7 +75,7 @@ Our working preview (`src/p2p/protocol.blood` and `src/p2p/transfer.blood`) impl
    - Payload is split into 32 KiB chunks (`CHUNK_SIZE = 32_768`), each framed with `[chunk_index_be: 8B][sha256: 32B][chunk_bytes]`.
    - Uses Blood's hardware-accelerated `std.crypto.sha256` (SHA-NI on x86-64, `FEAT_SHA256` on ARMv8) to verify every chunk upon arrival and verify the assembled file against `offer.sha256_hex` on `Complete`.
 4. **UDP LAN Peer Discovery (`BTP2D`):**
-   - Lightweight beacon (`BTP2D|<peer_id>|<display_name>|<tcp_port>|<team_id>`) broadcast on the local subnet so teammates in the same office/VPN appear automatically in the P2P Drawer.
+   - Lightweight beacon (`BTP2D|<peer_id>|<display_name>|<tcp_port>|<team_id>`) broadcast on the local subnet so teammates in the same office/VPN can be sent files from a one-to-one chat.
 
 ### NAT Traversal & Production Encryption Roadmap
 - **WAN / Cross-NAT Transfers:** Direct TCP works out-of-the-box on LANs and corporate VPNs (WireGuard/Tailscale/enterprise split-tunnel). For symmetric-NAT WAN peers, our research points to signaling SDP/ICE candidates inside a Teams channel post/metadata card, attempting UDP/TCP hole punching with STUN, and gracefully falling back to standard Teams Graph OneDrive/SharePoint upload when direct connectivity is blocked.

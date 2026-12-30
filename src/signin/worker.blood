@@ -1,0 +1,171 @@
+/// Background worker for sign-in, token renewal and the sample company, so the window never waits.
+/// The window and the worker talk through a `SignInBox`.
+namespace bloodyteams.signin
+
+@derive(Eq)
+pub enum SignInRequest {
+    SignIn { config: SignInConfig }
+    Renew { config: SignInConfig, tokens: Tokens }
+    /// Runs the sample company until cancelled.
+    Sample
+}
+
+@derive(Eq)
+pub enum SignInReply {
+    OpenBrowser { url: str }
+    Done { tokens: Tokens }
+    Failed { why: str }
+    SampleReady { url: str }
+}
+
+@derive(Eq)
+pub struct SignInBox {
+    /// Number of the newest request. Answers to older ones are dropped.
+    pub seq: u64 = 0u64
+    pub request: Option<SignInRequest> = .None
+    pub replies: Vec<SignInReply> = []
+    pub cancel: bool = false
+    pub quit: bool = false
+}
+
+pub fn SignInBox.ask(mut b: SignInBox, move request: SignInRequest) {
+    b.seq += 1u64
+    b.replies.clear()
+    b.request = .Some(move request)
+    // Ends whatever is still running. The worker clears this when it starts the new request.
+    b.cancel = true
+}
+
+pub fn SignInBox.stop(mut b: SignInBox) {
+    b.seq += 1u64
+    b.replies.clear()
+    b.request = .None
+    b.cancel = true
+}
+
+/// How long the browser may take to come back.
+priv const BROWSER_WAIT_NS: u64 = 600_000_000_000u64
+
+/// The local page Microsoft sends the browser back to.
+struct CallbackPage {
+    state: str
+    answer: Callback = Callback.Ignore
+}
+
+layer CallbackApp(page: std.sync.Shared<std.sync.Mutex<CallbackPage>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 1u32)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        let said = std.sync.Shared.with_mutex(page, { mut p =>
+            // The first real answer counts
+            if p.answer == .Ignore { p.answer = read_callback(query, p.state) }
+            match p.answer {
+                .Ignore => "This page only finishes a sign-in started in BloodyTeams."
+                .Code { .. } => "You're signed in. You can close this tab and go back to BloodyTeams."
+                .Refused { .. } => "Sign-in didn't finish. Go back to BloodyTeams to see why."
+            }
+        })
+        let body = "<!doctype html><meta charset=utf-8><title>BloodyTeams</title><body style='font:16px system-ui;background:#19191b;color:#f2f0f4;display:grid;place-items:center;height:90vh'><p>$said</p>"
+        http.Response.text(200u16, body).with_content_type("text/html; charset=utf-8").with_header("cache-control", "no-store").with_header("referrer-policy", "no-referrer")
+    }
+}
+
+priv fn stopped(box_: std.sync.Shared<std.sync.Mutex<SignInBox>>) -> bool {
+    std.sync.Shared.with_mutex(box_, { mut b => b.cancel || b.quit })
+}
+
+priv fn reply(box_: std.sync.Shared<std.sync.Mutex<SignInBox>>, seq: u64, move r: SignInReply) {
+    let said = move r
+    std.sync.Shared.with_mutex(box_, { mut b =>
+        if b.seq == seq { b.replies.push(said.clone()) }
+    })
+}
+
+priv fn browser_sign_in(box_: std.sync.Shared<std.sync.Mutex<SignInBox>>, seq: u64, cfg: SignInConfig, hint: str) -> Result<Tokens, str> needs {
+    http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    let made: Option<Pkce> = try new_pkce()
+    let .Some(pkce) = made else { return .Err("Couldn't start a secure sign-in on this computer.") }
+    let bound = try bloodyteams.mock.bind_local_mock()
+    let .Ok((listener, port, _)) = bound else { return .Err("Couldn't wait for the browser, because no local port was free.") }
+    defer std.sys.Net.close_quiet(move listener)
+    let page = std.sync.Shared.new_mutex<CallbackPage>(CallbackPage { state: pkce.state.clone() })
+    defer std.sync.Shared.release_mutex(move page)
+
+    reply(box_, seq, .OpenBrowser { url: authorize_url(cfg, pkce, port, hint) })
+    let until = std.perf.now_ns() + BROWSER_WAIT_NS
+    provide { CallbackApp(page) } {
+        let _: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(50u64), drain_ms: 300u64 }, { _ =>
+            let answered = std.sync.Shared.with_mutex(page, { mut p => p.answer != .Ignore })
+            if answered || stopped(box_) || std.perf.now_ns() >= until { http.TickAction.Stop } else { http.TickAction.Continue }
+        })
+    }
+    let answer = std.sync.Shared.with_mutex(page, { mut p => p.answer.clone() })
+    match answer {
+        .Code { code } => redeem_code(cfg, pkce, port, code)
+        .Refused { why } => .Err(why)
+        .Ignore => .Err("The browser didn't come back in time. Try again.")
+    }
+}
+
+/// Runs requests until `quit` is set.
+pub fn run_worker(box_: std.sync.Shared<std.sync.Mutex<SignInBox>>) needs {
+    http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process
+} {
+    loop {
+        let (quit, seq, request) = std.sync.Shared.with_mutex(box_, { mut b =>
+            let r = std.mem.take(mut b.request)
+            if r.is_some() { b.cancel = false }
+            (b.quit, b.seq, move r)
+        })
+        if quit { return }
+        let .Some(work) = move request else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+            continue
+        }
+        match move work {
+            .SignIn { config } => {
+                let done = match windows_silent(config) {
+                    .Some(t) => Result<Tokens, str>.Ok(t)
+                    .None => browser_sign_in(box_, seq, config, windows_account(config))
+                }
+                match move done {
+                    .Ok(tokens) => reply(box_, seq, .Done { tokens })
+                    .Err(why) => reply(box_, seq, .Failed { why })
+                }
+            }
+            .Renew { config, tokens } => {
+                let done = if tokens.from_windows {
+                    match windows_silent(config) {
+                        .Some(t) => Result<Tokens, str>.Ok(t)
+                        .None => Result<Tokens, str>.Err("Windows couldn't renew your sign-in. Sign in again.")
+                    }
+                } else {
+                    renew_tokens(config, tokens)
+                }
+                match move done {
+                    .Ok(fresh) => reply(box_, seq, .Done { tokens: fresh })
+                    .Err(why) => reply(box_, seq, .Failed { why })
+                }
+            }
+            .Sample => {
+                let bound = try bloodyteams.mock.bind_local_mock()
+                let .Ok((listener, _, url)) = bound else {
+                    reply(box_, seq, .Failed { why: "Couldn't start the sample company, because no local port was free." })
+                    continue
+                }
+                defer std.sys.Net.close_quiet(move listener)
+                let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.enterprise())
+                defer std.sync.Shared.release_mutex(move db)
+                reply(box_, seq, .SampleReady { url })
+                provide { bloodyteams.mock.MockTeamsApp(db) } {
+                    let _: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 100u64 }, { _ =>
+                        if stopped(box_) { http.TickAction.Stop } else { http.TickAction.Continue }
+                    })
+                }
+            }
+        }
+    }
+}

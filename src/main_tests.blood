@@ -12,7 +12,10 @@ test "happy: version_string and help_text describe BloodyTeams" {
 
 test "happy: parse_args handles default mock mode, custom server+token, version, and help flags" {
     let def_cfg = parse_args([])
-    assert def_cfg.use_embedded_mock
+    assert !def_cfg.use_embedded_mock && def_cfg.server_url.is_empty()
+    let sign = parse_args(["--client-id", "abc", "--tenant", "contoso.com"])
+    assert sign.client_id == "abc" && sign.tenant == "contoso.com"
+    assert parse_args(["--client-id"]).parse_error.is_some()
     assert def_cfg.parse_error.is_none()
     assert def_cfg.bearer_token == "bloodyteams-mock-token"
 

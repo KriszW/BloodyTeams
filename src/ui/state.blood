@@ -80,6 +80,10 @@ pub enum BackendEffect {
     ToggleReaction { channel_id: str, post_id: str, key: str, add: bool }
     SetPresence { status: bloodyteams.model.PresenceStatus }
     RefreshWorkspace
+    StartSignIn
+    StartSample
+    /// Stops a running sign-in or the sample company.
+    StopSignIn
     LoadCalendar
     /// Sends `calendar.draft` as it is when the effect runs.
     CreateMeeting
@@ -105,6 +109,7 @@ pub enum Msg {
     CloseDrawer
 
     Cal { msg: CalMsg }
+    SignIn { msg: SignInMsg }
     ShowChats
     ReloadChats
     SelectChat { idx: u64 }
@@ -176,6 +181,7 @@ pub struct AppState {
     pub selected_chat: u64 = 0u64
     pub chat_draft: str = ""
     pub calendar: CalendarState = CalendarState {}
+    pub signin: SignInState = SignInState {}
     /// Why the chat list couldn't be loaded, or empty.
     pub chats_error: str = ""
     /// Set when the open chat should jump to its newest message.
@@ -274,12 +280,14 @@ pub fn AppState.new(move client: bloodyteams.api.TeamsClient) -> AppState {
 
 /// Current user preferences, as persisted to disk.
 pub fn AppState.settings(s: AppState) -> bloodyteams.settings.Settings {
-    bloodyteams.settings.Settings { vim_motions: s.vim.enabled }
+    bloodyteams.settings.Settings { vim_motions: s.vim.enabled, client_id: s.signin.config.client_id.clone(), tenant: s.signin.config.tenant.clone() }
 }
 
 /// Applies loaded preferences, surfacing any load warning.
 pub fn AppState.apply_settings(mut s: AppState, move loaded: bloodyteams.settings.LoadedSettings) {
     s.vim.enabled = loaded.settings.vim_motions
+    s.signin.config.client_id = loaded.settings.client_id.clone()
+    s.signin.config.tenant = loaded.settings.tenant.clone()
     s.vim.enter_normal()
     if loaded.warning is .Some(w) { s.error_banner = w.clone() }
 }
@@ -291,7 +299,7 @@ priv fn clear_error(mut s: AppState) {
 }
 
 /// Shows a problem that trying again can't fix.
-priv fn show_error(mut s: AppState, move text: str) {
+pub fn show_error(mut s: AppState, move text: str) {
     s.error_banner = move text
     s.failed_effect = .None
 }
@@ -825,7 +833,15 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client, std.sys.
                 }
             }
             .ToggleReaction { channel_id, post_id, key, add } => {
-                match try s.client.set_reaction(channel_id, post_id, key, add, 1794474799021u64) {
+                let sent = if s.client.graph_only {
+                    let team_id = for ch in s.all_channels {
+                        if ch.id == channel_id { break ch.team_id.clone() }
+                    } else { "" }
+                    try s.client.set_graph_reaction(team_id, channel_id, post_id, key, add)
+                } else {
+                    try s.client.set_reaction(channel_id, post_id, key, add, 1794474799021u64)
+                }
+                match sent {
                     .Ok(_) => {
                         let me_id = s.me.id.clone()
                         for i in 0..s.all_posts.len() {
@@ -950,6 +966,9 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client, std.sys.
             }
             .SaveSettings => remaining.push(.SaveSettings)
             .OpenLink { url } => remaining.push(.OpenLink { url })
+            .StartSignIn => remaining.push(.StartSignIn)
+            .StartSample => remaining.push(.StartSample)
+            .StopSignIn => remaining.push(.StopSignIn)
         }
         if failure is .None && !s.error_banner.is_empty() {
             failure = .Some((s.error_banner.clone(), move again))
@@ -1279,6 +1298,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
             s.view = .Chats
             select_chat_idx(mut s, s.selected_chat)
         }
+        .SignIn { msg } => update_signin(mut s, move msg)
         .Cal { msg } => update_calendar(mut s, move msg, mut cmds)
         .ReloadChats => s.pending_effects.push(.LoadChats)
         .SelectChat { idx } => select_chat_idx(mut s, idx)
