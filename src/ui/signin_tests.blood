@@ -64,6 +64,14 @@ priv fn wait_reply(shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.Sig
     .None
 }
 
+/// Keeps the window's side running until an answer changes something, for up to 5 seconds.
+priv fn wait_for_window(mut s: AppState, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) needs { http.Client, std.sys.Clock } {
+    for _ in 0..500u64 {
+        if s.poll_signin(shared) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
 /// Does what the browser does: opens the page and follows it back to the app.
 priv fn act_as_browser(url: str) -> str needs { http.Client } {
     let page: Option<http.ClientResponse> = try http.Client.execute(http.ClientRequest.get(url))
@@ -153,10 +161,7 @@ test "e2e: signs in through the browser, renews the token, uses Graph for reacti
                     s.signin.renew_at = 0i64
                     let _ = s.poll_signin(shared)
                     assert s.signin.renewing
-                    for _ in 0..500u64 {
-                        if s.poll_signin(shared) { break }
-                        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
-                    }
+                    wait_for_window(mut s, shared)
                     assert !s.signin.renewing && s.client.bearer_token.starts_with("access-") && s.client.bearer_token != tokens.access
                     assert s.chat_draft == "half a message" && !s.signin.open
 
@@ -164,10 +169,7 @@ test "e2e: signs in through the browser, renews the token, uses Graph for reacti
                     std.sync.Shared.with_mutex(db, { mut st => st.refresh_token = "revoked" })
                     s.signin.renew_at = 0i64
                     let _ = s.poll_signin(shared)
-                    for _ in 0..500u64 {
-                        if s.poll_signin(shared) { break }
-                        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
-                    }
+                    wait_for_window(mut s, shared)
                     assert s.error_banner.contains("expired") && s.chat_draft == "half a message"
 
                     // The sample company runs without an account

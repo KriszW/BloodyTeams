@@ -145,7 +145,7 @@ priv fn run_desktop_window(cfg: LaunchConfig, shared: std.sync.Shared<std.sync.M
             state.flush_signin_effects(shared)
             state.flush_api_effects()
             state.flush_p2p_effects()
-            state.flush_settings_effects(prefs_path.clone())
+            state.flush_settings_effects(prefs_path)
             state.flush_link_effects()
             scene.invalidate()
         } else if !state.signin.open && std.perf.now_ns() >= next_poll {

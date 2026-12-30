@@ -86,16 +86,17 @@ pub fn update_signin(mut s: AppState, move msg: SignInMsg) {
     }
 }
 
+priv fn ask_to_sign_in(config: bloodyteams.signin.SignInConfig, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) {
+    std.sync.Shared.with_mutex(shared, { mut b => b.ask(.SignIn { config: config.clone() }) })
+}
+
 /// Hands queued sign-in work to the worker.
 pub fn AppState.flush_signin_effects(mut s: AppState, shared: std.sync.Shared<std.sync.Mutex<bloodyteams.signin.SignInBox>>) {
     let queue = std.mem.take(mut s.pending_effects)
     let remaining: Vec<BackendEffect> = []
     for eff in move queue {
         match move eff {
-            .StartSignIn => {
-                let config = s.signin.config.clone()
-                std.sync.Shared.with_mutex(shared, { mut b => b.ask(.SignIn { config: config.clone() }) })
-            }
+            .StartSignIn => ask_to_sign_in(s.signin.config, shared)
             .StartSample => std.sync.Shared.with_mutex(shared, { mut b => b.ask(.Sample) })
             .StopSignIn => std.sync.Shared.with_mutex(shared, { mut b => b.stop() })
             other => remaining.push(move other)
