@@ -1,6 +1,6 @@
 # BloodyTeams Architecture
 
-**BloodyTeams** is a fast, native desktop Microsoft Teams client built in **Blood 0.0.28** (`anomalyco/blood`), featuring a **red-black obsidian & crimson** visual design and a **Discord-inspired workspace layout** where Teams behave as servers, sub-teams/channels behave as channels, and channel posts work as true structured posts with titles, importance levels, reactions, attachments, and dedicated reply threads.
+**BloodyTeams** is a fast, native desktop Microsoft Teams client built in **Blood 0.0.28** from our own protocol and systems research, featuring a **red-black obsidian & crimson** visual design and a **Discord-inspired workspace layout** where Teams behave as servers, sub-teams/channels behave as channels, and channel posts work as true structured posts with titles, importance levels, reactions, attachments, and dedicated reply threads.
 
 ## Design Pillars
 

@@ -1,6 +1,6 @@
 # BloodyTeams
 
-A fast, native **Microsoft Teams** desktop client written in **Blood** (`anomalyco/blood`), featuring a **red-black obsidian & crimson theme** and a **Discord-inspired layout** where Teams act as servers, sub-teams act as channels, and channel posts behave like structured posts with subjects, importance badges, reactions, and threaded replies.
+A fast, native **Microsoft Teams** desktop client written in **Blood**, built from our own protocol and systems research. It features a **red-black obsidian & crimson theme** and a **Discord-inspired layout** where Teams act as servers, sub-teams act as channels, and channel posts behave like structured posts with subjects, importance badges, reactions, and threaded replies.
 
 ## Highlights
 
