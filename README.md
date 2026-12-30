@@ -35,7 +35,7 @@ See [docs/PREVIEW_RESEARCH.md](docs/PREVIEW_RESEARCH.md) for our technical inves
 
 ### Prerequisites
 - **Blood `0.0.28`** (installed automatically via `./scripts/install-toolchain.sh` with SHA-256 verification)
-- **Clang 16+** (`clang` on Linux/macOS, LLVM `clang.exe` + `lld-link.exe` on Windows)
+- **Clang 19+** (`clang-19` on Ubuntu 24.04 with `BLOOD_CC=clang-19`, Apple Clang on macOS, LLVM `clang.exe` + `lld-link.exe` on Windows)
 - On Linux desktop GUI builds: Wayland/X11/FreeType/HarfBuzz headers and `wgpu-native` (optional for headless `blood test`)
 
 ### Quick Start
