@@ -93,7 +93,7 @@ pub fn html_to_plain(raw: str) -> str {
     }
 
     let _ = in_at
-    let stripped = out.to_str() catch { _ => "" }
+    let stripped = out.to_str() catch { std.Malformed { .. } => raw.clone() }
     let decoded = html.decode_entities(stripped)
     // Normalize non-breaking spaces (U+00A0 -> ASCII space) and collapse excessive blank lines
     let normalized = decoded.replace("\u{00a0}", " ")
@@ -113,7 +113,7 @@ pub fn html_to_plain(raw: str) -> str {
         }
     }
     while !clean_lines.is_empty() && clean_lines[clean_lines.len() - 1].is_empty() {
-        let _ = clean_lines.pop() catch { _ => "" }
+        let _ = clean_lines.pop() catch { std.NotFound {} => break }
     }
     std.text.join(clean_lines, "\n")
 }
@@ -127,7 +127,7 @@ priv fn format_inline_markdown(line: str) -> str {
         let b = line.byte(i)
         // Inline code: `...`
         if b == '`' {
-            let end_opt = line.find_from("`", i + 1) catch { _ => n }
+            let end_opt = line.find_from("`", i + 1) catch { std.NotFound {} => n }
             if end_opt < n && end_opt > i + 1 {
                 let code_txt = line[(i + 1)..end_opt].clone()
                 out.push_str("<code>")
@@ -139,7 +139,7 @@ priv fn format_inline_markdown(line: str) -> str {
         }
         // Bold: **...**
         if b == '*' && i + 1 < n && line.byte(i + 1) == '*' {
-            let end_opt = line.find_from("**", i + 2) catch { _ => n }
+            let end_opt = line.find_from("**", i + 2) catch { std.NotFound {} => n }
             if end_opt < n && end_opt > i + 2 {
                 let bold_txt = line[(i + 2)..end_opt].clone()
                 out.push_str("<strong>")
@@ -151,9 +151,9 @@ priv fn format_inline_markdown(line: str) -> str {
         }
         // Markdown link: [label](url) — strictly validated with html.is_safe_url
         if b == '[' {
-            let close_br = line.find_from("](", i + 1) catch { _ => n }
+            let close_br = line.find_from("](", i + 1) catch { std.NotFound {} => n }
             if close_br < n {
-                let close_par = line.find_from(")", close_br + 2) catch { _ => n }
+                let close_par = line.find_from(")", close_br + 2) catch { std.NotFound {} => n }
                 if close_par < n {
                     let label = line[(i + 1)..close_br].clone()
                     let url = line[(close_br + 2)..close_par].clone()
@@ -182,7 +182,7 @@ priv fn format_inline_markdown(line: str) -> str {
         }
         i += 1
     }
-    out.to_str() catch { _ => "" }
+    out.to_str() catch { std.Malformed { .. } => html.escape_text(line) }
 }
 
 /// Encodes user-authored Markdown text into Microsoft Teams `<p>...</p>` HTML format.
@@ -215,7 +215,7 @@ pub fn markdown_to_teams_html(src: str) -> str {
             out.push_str("<p>&nbsp;</p>")
         } else if line.starts_with("> ") {
             out.push_str("<blockquote><p>")
-            out.push_str(format_inline_markdown(line[2..line.len()]))
+            out.push_str(format_inline_markdown(line[2..line.len()].clone()))
             out.push_str("</p></blockquote>")
         } else {
             out.push_str("<p>")
@@ -226,7 +226,7 @@ pub fn markdown_to_teams_html(src: str) -> str {
     if in_code {
         out.push_str("</code></pre>")
     }
-    out.to_str() catch { _ => "" }
+    out.to_str() catch { std.Malformed { .. } => html.escape_text(trimmed) }
 }
 
 /// Extracts unique `@handle` mention tokens from plain text or Markdown.

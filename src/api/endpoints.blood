@@ -107,7 +107,7 @@ pub fn encode_path_segment(seg: str) -> str {
             out.push_byte(hex_digit(b & 0x0fu8))
         }
     }
-    out.to_str() catch { _ => "" }
+    out.to_str() catch { std.Malformed { .. } => seg.clone() }
 }
 
 priv fn from_hex_nibble(b: u8) -> Option<u8> {

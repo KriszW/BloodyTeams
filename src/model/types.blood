@@ -242,7 +242,7 @@ pub fn compute_initials(name: str) -> str {
         }
     }
     if count == 0 { return "?" }
-    out.to_str() catch { _ => "?" }
+    out.to_str() catch { std.Malformed { .. } => "?" }
 }
 
 /// Maps standard Teams reaction emotion keys to display glyphs.

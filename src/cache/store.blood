@@ -322,7 +322,7 @@ pub fn load_replies(post_id: str) -> Vec<bloodyteams.model.Reply> needs { sql.Db
     """.query_as<ReplyRow>()?
     let out: Vec<bloodyteams.model.Reply> = []
     for r in move rows {
-        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) catch { _ => [] }
+        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) ?? []
         out.push(bloodyteams.model.Reply {
             id: r.id
             post_id: r.post_id
@@ -350,8 +350,8 @@ pub fn load_posts(channel_id: str) -> Vec<bloodyteams.model.Post> needs { sql.Db
     """.query_as<PostRow>()?
     let out: Vec<bloodyteams.model.Post> = []
     for r in move rows {
-        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) catch { _ => [] }
-        let attachments = std.json.decode<Vec<bloodyteams.model.Attachment>>(r.attachments_json) catch { _ => [] }
+        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) ?? []
+        let attachments = std.json.decode<Vec<bloodyteams.model.Attachment>>(r.attachments_json) ?? []
         let replies = load_replies(r.id)?
         let rcount = replies.len()
         out.push(bloodyteams.model.Post {

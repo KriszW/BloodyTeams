@@ -81,7 +81,7 @@ pub fn parse_args(args: Vec<str>) -> LaunchConfig {
 
 /// Launches the native GPU desktop window wired to `TeamsClient`.
 priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ui.WindowHost, http.Client
+    std.sys.Net, std.tasks.Tasks, ui.WindowHost, http.Client
 } {
     let client = bloodyteams.api.TeamsClient.for_mock(base_url, token)
     let state = bloodyteams.ui.AppState.new(move client)

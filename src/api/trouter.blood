@@ -62,9 +62,9 @@ priv fn split_trouter_payload(frame: str) -> Option<(u8, str, str)> {
     if frame.is_empty() { return .None }
     let kind = frame.byte(0)
     if frame.len() < 3 || frame.byte(1) != ':' { return .None }
-    let c2 = frame.find_from(":", 2) catch { _ => return .None }
+    let c2 = frame.find_from(":", 2) catch { std.NotFound {} => return .None }
     let id_part = frame[2..c2].clone()
-    let c3 = frame.find_from(":", c2 + 1) catch { _ => return .Some((kind, move id_part, "")) }
+    let c3 = frame.find_from(":", c2 + 1) catch { std.NotFound {} => return .Some((kind, move id_part, "")) }
     let payload = if c3 + 1 <= frame.len() { frame[(c3 + 1)..frame.len()].clone() } else { "" }
     .Some((kind, move id_part, move payload))
 }
@@ -169,7 +169,7 @@ pub fn extract_conversation_id(link: str) -> str {
         .Ok(semi) => base[0..semi].clone()
         .Err(_) => base
     }
-    decode_path_segment(clean) catch { _ => clean }
+    decode_path_segment(clean) catch { std.Malformed { .. } => clean }
 }
 
 /// Classifies an inbound Trouter `Push` frame into a semantic `RealtimeEvent`.

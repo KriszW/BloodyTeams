@@ -35,7 +35,7 @@ pub fn check_http_status(resp: http.ClientResponse) fails { ApiError } {
         let retry = resp.retry_after_secs() ?? 5u64
         fail ApiError.RateLimited { retry_after_secs: retry }
     }
-    let body_txt = resp.text() catch { _ => "" }
+    let body_txt = resp.text() ?? "(non-utf8 response body)"
     fail ApiError.ServerError { status: code, detail: move body_txt }
 }
 
