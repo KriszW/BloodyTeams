@@ -1,0 +1,161 @@
+/// Teams emotes: reaction keys, `:shortcode:` expansion, and splitting text around emotes.
+namespace bloodyteams.model
+
+/// One emote usable as a reaction and inside messages.
+@derive(Eq, Show)
+pub struct Emote {
+    /// Teams reaction key, also the `:shortcode:` typed in messages.
+    pub key: str
+    /// Unicode sent in message bodies, without a trailing variation selector.
+    pub glyph: str
+    /// Human-readable name for labels and screen readers.
+    pub name: str
+}
+
+/// How many leading entries of `emotes()` are the standard Teams quick reactions.
+pub const QUICK_REACTION_COUNT: u64 = 6u64
+
+/// All supported emotes. The order matches the artwork in `src/ui/art_data.blood`.
+pub fn emotes() -> Vec<Emote> {
+    [
+        Emote { key: "like", glyph: "👍", name: "Like" },
+        Emote { key: "heart", glyph: "❤", name: "Heart" },
+        Emote { key: "laugh", glyph: "😂", name: "Laugh" },
+        Emote { key: "surprised", glyph: "😮", name: "Surprised" },
+        Emote { key: "sad", glyph: "😢", name: "Sad" },
+        Emote { key: "angry", glyph: "😡", name: "Angry" },
+        Emote { key: "fire", glyph: "🔥", name: "Fire" },
+        Emote { key: "rocket", glyph: "🚀", name: "Rocket" },
+        Emote { key: "eyes", glyph: "👀", name: "Eyes" },
+        Emote { key: "celebrate", glyph: "🎉", name: "Celebrate" },
+        Emote { key: "clap", glyph: "👏", name: "Clap" },
+        Emote { key: "thanks", glyph: "🙏", name: "Thanks" },
+        Emote { key: "ok", glyph: "👌", name: "OK" },
+        Emote { key: "dislike", glyph: "👎", name: "Dislike" },
+        Emote { key: "hundred", glyph: "💯", name: "Hundred" },
+        Emote { key: "check", glyph: "✅", name: "Check" },
+        Emote { key: "cross", glyph: "❌", name: "Cross" },
+        Emote { key: "thinking", glyph: "🤔", name: "Thinking" },
+        Emote { key: "smile", glyph: "🙂", name: "Smile" },
+        Emote { key: "grin", glyph: "😀", name: "Grin" },
+        Emote { key: "wink", glyph: "😉", name: "Wink" },
+        Emote { key: "cool", glyph: "😎", name: "Cool" },
+        Emote { key: "hearteyes", glyph: "😍", name: "Heart eyes" },
+        Emote { key: "party", glyph: "🥳", name: "Party" },
+        Emote { key: "sweat", glyph: "😅", name: "Nervous laugh" },
+        Emote { key: "sob", glyph: "😭", name: "Sob" },
+        Emote { key: "facepalm", glyph: "🤦", name: "Facepalm" },
+        Emote { key: "shrug", glyph: "🤷", name: "Shrug" },
+        Emote { key: "wave", glyph: "👋", name: "Wave" },
+        Emote { key: "muscle", glyph: "💪", name: "Muscle" },
+        Emote { key: "coffee", glyph: "☕", name: "Coffee" },
+        Emote { key: "bug", glyph: "🐛", name: "Bug" },
+        Emote { key: "idea", glyph: "💡", name: "Idea" },
+        Emote { key: "star", glyph: "⭐", name: "Star" },
+        Emote { key: "skull", glyph: "💀", name: "Skull" },
+        Emote { key: "salute", glyph: "🫡", name: "Salute" },
+    ]
+}
+
+/// Index in `list` for a reaction key, accepting the aliases other clients send.
+pub fn emote_index(list: Vec<Emote>, key: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(key.trim())
+    let want = match lower {
+        "yes" => "like"
+        "tada" => "celebrate"
+        _ => lower
+    }
+    for i in 0..list.len() {
+        // Some clients leave out the variation selector that asks for the colour form
+        if list[i].key == want || list[i].glyph.replace("\u{FE0F}", "") == want.replace("\u{FE0F}", "") { return .Some(i) }
+    }
+    .None
+}
+
+/// A run of message text or a single emote, produced by `split_emotes`.
+@derive(Eq, Show)
+pub enum TextPiece {
+    Text { text: str }
+    Emote { idx: u64 }
+}
+
+priv fn matches_at(s: str, at: u64, needle: str) -> bool {
+    if needle.is_empty() || at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Bytes taken by a variation selector (U+FE0F) or skin tone (U+1F3FB..U+1F3FF) at `at`.
+priv fn modifier_len(s: str, at: u64) -> u64 {
+    if matches_at(s, at, "\u{FE0F}") { return 3u64 }
+    if at + 4u64 <= s.len() && s.byte(at) == 0xF0u8 && s.byte(at + 1) == 0x9Fu8 && s.byte(at + 2) == 0x8Fu8 && s.byte(at + 3) >= 0xBBu8 {
+        return 4u64
+    }
+    0u64
+}
+
+/// Splits `text` into plain runs and supported emotes. Unknown emoji stay in the text.
+pub fn split_emotes(list: Vec<Emote>, text: str) -> Vec<TextPiece> {
+    let out: Vec<TextPiece> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) < 0x80u8 {
+            i += 1
+            continue
+        }
+        let hit = for e in 0..list.len() {
+            if matches_at(text, i, list[e].glyph) { break Option<u64>.Some(e) }
+        } else { Option<u64>.None }
+        let .Some(idx) = hit else {
+            i += 1
+            continue
+        }
+        if i > from { out.push(.Text { text: text[from..i].clone() }) }
+        out.push(.Emote { idx })
+        i += list[idx].glyph.len()
+        while modifier_len(text, i) > 0u64 { i += modifier_len(text, i) }
+        from = i
+    }
+    if from < text.len() { out.push(.Text { text: text[from..text.len()].clone() }) }
+    out
+}
+
+/// Replaces known `:shortcodes:` with their emotes, leaving inline code and unknown codes alone.
+pub fn expand_shortcodes(text: str) -> str {
+    let list = emotes()
+    let out = ""
+    let in_code = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '`' { in_code = !in_code }
+        if b != ':' || in_code {
+            i += 1
+            continue
+        }
+        let end = text.find_from(":", i + 1) catch { std.NotFound {} => break }
+        let hit = for e in 0..list.len() {
+            if list[e].key == text[(i + 1)..end] { break Option<u64>.Some(e) }
+        } else { Option<u64>.None }
+        let .Some(idx) = hit else {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        out.push(list[idx].glyph)
+        i = end + 1
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Appends an emote shortcode to a draft, separated by one space from any preceding word.
+pub fn append_shortcode(draft: str, key: str) -> str {
+    let sep = if draft.is_empty() || draft.ends_with(" ") { "" } else { " " }
+    "$draft$sep:$key: "
+}

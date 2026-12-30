@@ -95,27 +95,27 @@ test "happy: mode transitions between Normal, Insert, Visual, Search, and Comman
     assert v.mode == .Normal
 }
 
-test "happy: parse_command handles team, ch, post, search, status, p2p, sync, help, and quit" {
+test "happy: parse_command handles team, ch, post, search, status, dm, sync, help, and quit" {
     assert parse_command(":team Core Engineering") == .SwitchTeam { query: "Core Engineering" }
     assert parse_command("ch arch") == .SwitchChannel { query: "arch" }
     assert parse_command(":post Q4 Launch") == .NewPost { subject: "Q4 Launch" }
     assert parse_command(":search trouter") == .Search { query: "trouter" }
     assert parse_command(":status dnd") == .SetStatus { status: .DoNotDisturb }
     assert parse_command(":status online") == .SetStatus { status: .Available }
-    assert parse_command(":p2p") == .OpenP2p
+    assert parse_command(":dm Maya") == .OpenChat { query: "Maya" }
+    assert parse_command(":p2p") is .Unknown { .. }
     assert parse_command(":sync") == .Refresh
     assert parse_command(":help") == .ToggleHelp
     assert parse_command(":q") == .Quit
     assert shortcut_catalog().len() >= 10u64
 }
 
-test "happy: Ctrl+K, Ctrl+P, Ctrl+d, Ctrl+u work globally and in Normal mode" {
+test "happy: Ctrl+K, Ctrl+d, Ctrl+u work globally and in Normal mode" {
     let v = VimEngine.new()
     v.enter_insert()
     // Ctrl+K works even from Insert mode
     assert v.handle_char(107u32, true, false) == .OpenSearch
     assert v.mode == .Search
-    assert v.handle_char(112u32, false, true) == .ToggleP2pDrawer
     v.enter_normal()
     assert v.handle_char(100u32, true, false) == .HalfPageDown
     assert v.handle_char(117u32, true, false) == .HalfPageUp
@@ -164,4 +164,11 @@ test "bad: invalid second key in multi-key chords returns InvalidChord and reset
     assert v.handle_char(121u32, false, false) == .Pending // y
     assert v.handle_char(113u32, false, false) is .InvalidChord { .. } // yq
     assert v.pending == .None
+}
+
+test "happy: help lists Vim shortcuts only when Vim motions are enabled" {
+    let off = active_shortcuts(false)
+    let on = active_shortcuts(true)
+    assert off == desktop_shortcuts()
+    assert on.len() == off.len() + shortcut_catalog().len()
 }

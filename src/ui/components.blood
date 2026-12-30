@@ -1,22 +1,30 @@
-/// Discord-inspired red-black native GPU UI layout for BloodyTeams (`pkg/ui`).
-/// Structure:
-///   Far-Left Server Rail (Teams) | Channel Sidebar (Sub-teams + Presence) |
-///   Main Post Feed (Structured Posts + Composer + Vim Bar) | Collapsible Right Drawer (Thread / P2P)
-///   + Modal Overlays (Universal Fuzzy Search & Vim Shortcuts Cheat Sheet).
+/// The BloodyTeams window:
+///   Team rail | Channel sidebar | Post feed (composer, posts, status bar) | Thread drawer
+///   Team rail | Chat list       | Direct messages, the only place to send files person to person
+///   plus dialogs: Search, Settings, Shortcuts, Delete confirmation.
 namespace bloodyteams.ui
 
-priv fn register_vim_bindings(s: AppState, mut v: ui.View<Msg>) {
-    // Always-available global shortcuts
+priv const RAIL_W: f32 = 68.0
+priv const SIDEBAR_W: f32 = 248.0
+priv const DRAWER_W: f32 = 372.0
+/// Longest comfortable line for post text.
+priv const TEAM_H: f32 = 44.0
+priv const TEAM_GAP: f32 = 10.0
+priv const READING_W: f32 = 720.0
+priv const VISIBLE_HITS: u64 = 7u64
+
+priv fn register_shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    // Always available
     if s.modal != .None {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
     } else {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
     }
     v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenSearch)       // Ctrl/Cmd+K
-    v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods { cmd: true }, .ToggleP2pDrawer)  // Ctrl/Cmd+P
+    v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, .ToggleSettings)    // Ctrl/Cmd+,
 
-    // Normal & Visual mode Vim motions (disabled when Insert/Search/Command or modal is open!)
-    if s.modal != .None { return }
+    // Vim motions: only when enabled in Settings, in Normal or Visual mode, with nothing open on top
+    if !s.vim.enabled || s.modal != .None { return }
     if s.vim.mode != .Normal && s.vim.mode != .Visual { return }
 
     for ch in [
@@ -48,521 +56,1222 @@ priv fn register_vim_bindings(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch }, ui.Mods {}, .VimKey { ch, ctrl: false, cmd: false })
     }
     v.key(ui.KeyIn.Enter, ui.Mods {}, .VimKey { ch: 13u32, ctrl: false, cmd: false })
-    v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { cmd: true }, .VimKey { ch: 100u32, ctrl: true, cmd: false }) // Ctrl+d
-    v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods { cmd: true }, .VimKey { ch: 117u32, ctrl: true, cmd: false }) // Ctrl+u
 }
 
-priv fn ui_reaction_label(key: str) -> str {
-    let lower = std.text.ascii_lower_str(key.trim())
-    match lower {
-        "like" | "yes" => "+1"
-        "heart" => "Heart"
-        "laugh" => "Haha"
-        "surprised" => "Wow"
-        "sad" => "Sad"
-        "angry" => "Angry"
-        "fire" => "Fire"
-        "rocket" => "Rocket"
-        "eyes" => "Eyes"
-        _ => key.clone()
+/// Name of the main modifier key on this system, as part of a shortcut label.
+priv fn shortcut_label(keys: str) -> str {
+    if std.os.target() is .MacOs { keys.replace("Ctrl+", "Cmd+") } else { keys.clone() }
+}
+
+// --- Small building blocks ---
+
+priv fn draw_icon(s: AppState, mut v: ui.View<Msg>, key: str, icon: Icon, tint: Tint, size: f32 = 20.0) {
+    v.image(key, ui.Size { w: size, h: size }, s.art.icon(icon, tint))
+}
+
+/// Square button showing only an icon. `label` is its accessible name.
+priv fn icon_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, tint: Tint, size: f32, style: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        draw_icon(s, mut v, "icon", icon, tint)
     }
 }
 
-priv fn ui_channel_label(ch: bloodyteams.model.Channel) -> str {
-    let base = match ch.kind {
-        .Standard => "# ${ch.display_name}"
-        .Private => "# ${ch.display_name} [priv]"
-        .Shared => "# ${ch.display_name} [ext]"
-    }
-    if ch.unread_count > 0u64 {
-        "$base (${ch.unread_count})"
-    } else {
-        base
+/// Button with an optional leading icon and a text label.
+priv fn text_button(s: AppState, mut v: ui.View<Msg>, key: str, label: str, icon: Option<Icon>, style: ui.StyleId, text: ui.StyleId, move msg: Msg, h: f32 = 36.0) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        if icon is .Some(i) { draw_icon(s, mut v, "icon", i, .Bright) }
+        v.text("label", label, text)
     }
 }
 
-/// Far-left Discord-style Server Rail listing Teams as server badges + utility buttons.
-priv fn draw_server_rail(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
-    v.col("rail", ui.Box { w: .Fixed { pt: 76.0 }, h: .Fill, gap: 8.0, align: .Center, style: st.rail }) { mut v =>
-        v.col("brand", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: st.brand_badge }) { mut v =>
-            v.text("brand-txt", "BT", st.text_title)
+/// One option in a single-choice group.
+priv fn choice_button(st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let style = if active { st.choice_active } else { st.choice }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe(if active { ui.SELECTED } else { 0u8 }, "")
+        v.text("label", label, if active { st.choice_active_text } else { st.choice_text })
+    }
+}
+
+priv fn draw_avatar(mut v: ui.View<Msg>, key: str, user_id: str, name: str, size: f32) {
+    let (bg, fg) = avatar_colors(user_id)
+    ui.kit.avatar_initials(mut v, key, bloodyteams.model.compute_initials(name), size, bg, fg, .Circle)
+}
+
+priv fn draw_presence_dot(c: CrimsonColors, mut v: ui.View<Msg>, key: str, status: bloodyteams.model.PresenceStatus) {
+    let color = presence_color(c, status)
+    // Away and Offline are rings, so status doesn't rely on color alone
+    let hollow = status is .Away | .BeRightBack | .Offline
+    let style = v.style(ui.Style {
+        bg: .Some(if hollow { c.sidebar } else { color })
+        border_w: 2.5
+        border: .Some(color)
+        radius: 6.0
+    })
+    v.rect(key, ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style })
+}
+
+/// Count badge; mentions are crimson.
+priv fn draw_count(c: CrimsonColors, mut v: ui.View<Msg>, key: str, count: u64, mention: bool) {
+    let label = if count > 99u64 { "99+" } else { "$count" }
+    let style = v.style(ui.Style {
+        bg: .Some(if mention { c.crimson } else { c.raised_strong })
+        radius: 10.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    let text = v.style(ui.Style {
+        font: ui.Font.aligned(SMALL_PT, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(if mention { c.on_crimson } else { c.text })
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, min_w: 20.0, align: .Center, justify: .Center, style }) { mut v =>
+        v.text("n", label, text)
+    }
+}
+
+/// A key combination in a small bordered box.
+priv fn draw_keys(st: UiStyles, mut v: ui.View<Msg>, key: str, keys: str) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: st.key }) { mut v =>
+        v.text("text", shortcut_label(keys), st.key_text)
+    }
+}
+
+priv fn draw_key_hint(st: UiStyles, mut v: ui.View<Msg>, key: str, keys: str, label: str) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        draw_keys(st, mut v, "keys", keys)
+        v.text("label", label, st.small)
+    }
+}
+
+/// Grid of all emotes. Each button sends `pick(key)`.
+priv fn draw_emote_picker(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, title: str, per_row: u64, pick: |str| -> Msg) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st.picker }) { mut v =>
+        v.row("picker-head", ui.Box { w: .Fixed { pt: per_row.to_f32() * 36.0 }, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("picker-title", title, st.small_strong)
+            v.spacer("picker-sp", .Fill, .Fixed { pt: 1.0 })
+            icon_button(s, mut v, "btn-close-picker", "Close", .Close, .Muted, 30.0, st.btn_icon, .ClosePopup)
         }
+        let i: u64 = 0
+        while i < s.emotes.len() {
+            v.row("picker-row-${i / per_row}", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                for e in i..std.num.min<u64>(i + per_row, s.emotes.len()) {
+                    let emote = s.emotes[e]
+                    v.row("pick-${emote.key}", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: st.btn_icon }) { mut v =>
+                        v.on_click(pick(emote.key))
+                        v.describe_label(emote.name)
+                        draw_emote(s, st, mut v, "emote", e, 24.0)
+                    }
+                }
+            }
+            i += per_row
+        }
+    }
+}
 
-        // Teams ("Servers") list
-        v.scroll("teams-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            for i in 0..s.teams.len() {
-                let team = s.teams[i]
-                let active = i == s.selected_team
-                let btn_st = if active { st.server_btn_active } else { st.server_btn }
-                v.button_box("team-$i", team.initials.clone(), .Fixed { pt: 54.0 }, .Fixed { pt: 46.0 }, btn_st, .SelectTeam { idx: i })
+// --- Team rail ---
+
+priv fn draw_team(s: AppState, c: CrimsonColors, st: UiStyles, i: u64, mut v: ui.View<Msg>) {
+    let team = s.teams[i]
+    let active = s.view == .Teams && i == s.selected_team
+    let pip = v.style(ui.Style {
+        bg: .Some(if active { c.crimson } else { c.rail })
+        radii: .Some(ui.CornerRadii { tr: 4.0, br: 4.0 })
+    })
+    let initials = v.style(ui.Style {
+        font: ui.Font.aligned(BODY_PT, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(if active { c.text_inverse } else { c.text_secondary })
+    })
+    v.row("team-row-$i", ui.Box { w: .Fill, h: .Fixed { pt: TEAM_H }, gap: 8.0, align: .Center }) { mut v =>
+        v.rect("pip", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 28.0 }, style: pip })
+        v.row("team-$i", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: if active { st.team_active } else { st.team } }) { mut v =>
+            v.on_click(.SelectTeam { idx: i })
+            v.describe_label(if team.unread_count > 0 { "${team.display_name}, ${team.unread_count} unread" } else { team.display_name.clone() })
+            v.describe(if active { ui.SELECTED } else { 0u8 }, "")
+            v.text("initials", team.initials, initials)
+        }
+        if team.unread_count > 0 && !active {
+            let dot = v.style(ui.Style { bg: .Some(c.crimson), radius: 4.0 })
+            v.rect("unread", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+        }
+    }
+}
+
+/// Name of the team under the pointer, because many teams share initials.
+priv fn draw_team_tip(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    for i in 0..s.teams.len() {
+        if !v.hover_within(rail_scroll_id().child("team-row-$i").child("team-$i")) { continue }
+        let top = s.rail_top + i.to_f32() * (TEAM_H + TEAM_GAP) + 6.0
+        let place = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: RAIL_W + 4.0, top, right: 0.0, bottom: 0.0 } })
+        v.col("team-tip", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+            v.row("tip", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: st.tip }) { mut v =>
+                v.text("name", s.teams[i].display_name, st.label)
+                v.decorative()
             }
         }
-
-        // Bottom utility buttons: Search, P2P, Vim Help
-        let search_st = if s.modal == .Search { st.rail_tool_btn_active } else { st.rail_tool_btn }
-        v.button_box("rail-search", "Find", .Fixed { pt: 54.0 }, .Fixed { pt: 34.0 }, search_st, .OpenSearch)
-
-        let p2p_st = if s.drawer == .P2p { st.rail_tool_btn_active } else { st.rail_tool_btn }
-        v.button_box("rail-p2p", "P2P", .Fixed { pt: 54.0 }, .Fixed { pt: 34.0 }, p2p_st, .ToggleP2pDrawer)
-
-        let help_st = if s.modal == .Help { st.rail_tool_btn_active } else { st.rail_tool_btn }
-        v.button_box("rail-help", "?", .Fixed { pt: 54.0 }, .Fixed { pt: 34.0 }, help_st, .ToggleHelp)
+        return
     }
 }
 
-/// Discord-style Channel Sidebar displaying active Team info, Sub-team channels, and own presence bar.
-priv fn draw_channel_sidebar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
-    let team_name = if s.selected_team < s.teams.len() { s.teams[s.selected_team].display_name.clone() } else { "No Team" }
-    let team_desc = if s.selected_team < s.teams.len() { s.teams[s.selected_team].description.clone() } else { "" }
+priv fn rail_tool(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, label: str, icon: Icon, active: bool, move msg: Msg) {
+    v.col(key, ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 50.0 }, gap: 2.0, align: .Center, justify: .Center, style: if active { st.tool_active } else { st.tool } }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe(if active { ui.SELECTED } else { 0u8 }, "")
+        draw_icon(s, mut v, "icon", icon, if active { .Bright } else { .Muted })
+        v.text("label", label, st.small_center)
+    }
+}
+
+priv fn draw_rail(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, gap: 6.0, align: .Center, style: st.rail }) { mut v =>
+        let unread = s.unread_chats()
+        let on = s.view == .Chats
+        v.col("rail-chat", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 50.0 }, gap: 2.0, align: .Center, justify: .Center, style: if on { st.tool_active } else { st.tool } }) { mut v =>
+            v.on_click(.ShowChats)
+            v.describe_label(if unread > 0 { "Chat, $unread unread" } else { "Chat" })
+            v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+            v.row("mark", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 3.0, align: .Center }) { mut v =>
+                draw_icon(s, mut v, "icon", .Chat, if on { .Bright } else { .Muted })
+                if unread > 0 { draw_count(c, mut v, "unread", unread, true) }
+            }
+            v.text("label", "Chat", st.small_center)
+        }
+        v.rect("rail-line", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 1.0 }, style: st.line })
+        v.scroll("teams-scroll", ui.Box { w: .Fill, h: .Fill, gap: TEAM_GAP }) { mut v =>
+            for i in 0..s.teams.len() { draw_team(s, c, st, i, mut v) }
+        }
+        rail_tool(s, st, mut v, "rail-help", "Keys", .Keyboard, s.modal == .Help, .ToggleHelp)
+        rail_tool(s, st, mut v, "rail-settings", "Settings", .Settings, s.modal == .Settings, .ToggleSettings)
+    }
+}
+
+// --- Channel sidebar ---
+
+/// Channel row, marked the way Teams does it: standard channels are plain, private channels carry
+/// a lock, and shared channels carry the shared-channel icon.
+priv fn draw_channel(s: AppState, c: CrimsonColors, st: UiStyles, i: u64, ch: bloodyteams.model.Channel, mut v: ui.View<Msg>) {
+    let active = i == s.selected_channel
+    let unread = ch.unread_count > 0 || ch.mention_count > 0
+    let name = v.style(ui.Style {
+        font: font(BODY_PT, if unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active || unread { c.text } else { c.text_muted })
+    })
+    let kind = match ch.kind {
+        .Standard => ""
+        .Private => ", private channel"
+        .Shared => ", shared channel"
+    }
+    v.row("chan-$i", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: if active { st.list_row_active } else { st.list_row } }) { mut v =>
+        v.on_click(.SelectChannel { idx: i })
+        v.describe_label(if unread { "${ch.display_name}$kind, unread" } else { "${ch.display_name}$kind" })
+        v.describe(if active { ui.SELECTED } else { 0u8 }, "")
+        v.text("name", ch.display_name, name)
+        match ch.kind {
+            .Standard => ()
+            .Private => draw_icon(s, mut v, "kind", .Lock, .Muted, 16.0)
+            .Shared => draw_icon(s, mut v, "kind", .SharedChannel, .Muted, 16.0)
+        }
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if ch.mention_count > 0 {
+            draw_count(c, mut v, "mentions", ch.mention_count, true)
+        } else if ch.unread_count > 0 {
+            draw_count(c, mut v, "unread", ch.unread_count, false)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    let (name, about) = if s.selected_team < s.teams.len() {
+        (s.teams[s.selected_team].display_name.clone(), s.teams[s.selected_team].description.clone())
+    } else {
+        ("No team", "")
+    }
     let chans = s.active_channels()
 
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 236.0 }, h: .Fill, gap: 10.0, style: st.sidebar }) { mut v =>
-        // Active Server / Team Header
-        v.col("team-header", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
-            v.text("team-name", team_name, st.text_title)
-            if !team_desc.is_empty() {
-                v.text("team-desc", team_desc, st.text_muted)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 14.0, style: st.sidebar }) { mut v =>
+        if s.view == .Chats {
+            v.row("chats-header", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("chats-title", "Chat", st.title)
+                v.describe_heading()
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                icon_button(s, mut v, "btn-new-chat", "New chat", .NewChat, .Bright, 36.0, st.btn_icon, .NewChat)
             }
-        }
-
-        v.text("ch-section", "CHANNELS (${chans.len()})", st.text_section)
-
-        // Sub-teams / Channels list
-        v.scroll("chan-scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            for i in 0..chans.len() {
-                let ch = chans[i]
-                let active = i == s.selected_channel
-                let row_st = if active { st.channel_row_active } else { st.channel_row }
-                let title = ui_channel_label(ch)
-                v.button_box("chan-$i", title, .Fill, .Fixed { pt: 34.0 }, row_st, .SelectChannel { idx: i })
-            }
-        }
-
-        // Bottom Self User & Presence Status Bar
-        let dot_color = presence_color(c, s.me.presence)
-        let dot_st = v.style(ui.Style { bg: .Some(dot_color), radius: 5.0 })
-        v.col("status-bar", ui.Box { w: .Fill, gap: 6.0, style: st.status_bar }) { mut v =>
-            v.row("me-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.rect("presence-dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
-                v.text("me-name", s.me.display_name, st.text_post_subject)
-            }
-            v.button_box(
-                "btn-status-cycle",
-                "Status: ${s.me.presence.label()}",
-                .Fill,
-                .Fixed { pt: 30.0 },
-                st.btn_ghost,
-                .CyclePresence,
-            )
-        }
-    }
-}
-
-/// Renders a single structured Channel Post Card (Subject + Importance + Body + Reactions + Thread Footer).
-priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model.Post, mut v: ui.View<Msg>) {
-    let selected = idx == s.selected_post
-    let card_st = if selected { st.post_card_selected } else { st.post_card }
-    let short_ts = bloodyteams.model.format_timestamp_short(p.created_at)
-
-    v.col("post-$idx", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
-        // Top header row: Importance pill + Post Subject title
-        v.row("head-$idx", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            match p.importance {
-                .High => {
-                    v.row("imp-pill-$idx", ui.Box { w: .Hug, style: st.badge_high }) { mut v =>
-                        v.text("imp-$idx", "HIGH", st.badge_high)
-                    }
-                }
-                .Urgent => {
-                    v.row("imp-pill-$idx", ui.Box { w: .Hug, style: st.badge_urgent }) { mut v =>
-                        v.text("imp-$idx", "URGENT", st.badge_urgent)
-                    }
-                }
-                .Normal => ()
-            }
-            let heading = if p.subject.is_empty() { "Channel Post" } else { p.subject.clone() }
-            v.text("subj-$idx", heading, st.text_post_subject)
-        }
-
-        // Author + Timestamp metadata row
-        let meta_txt = if p.edited_at.is_some() {
-            "${p.sender_name} · $short_ts · (edited)"
         } else {
-            "${p.sender_name} · $short_ts"
-        }
-        v.text("meta-$idx", meta_txt, st.text_muted)
-
-        // Post body
-        let body_display = if p.deleted { "[This post was deleted]" } else { p.body_text.clone() }
-        v.text("body-$idx", body_display, st.text_body)
-
-        // Attachments chips
-        if !p.attachments.is_empty() && !p.deleted {
-            v.row("atts-$idx", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                for ai in 0..p.attachments.len() {
-                    let att = p.attachments[ai]
-                    let size_lbl = if att.size_bytes > 0u64 {
-                        " (${bloodyteams.model.format_bytes(att.size_bytes)})"
-                    } else {
-                        ""
-                    }
-                    v.row("att-pill-$idx-$ai", ui.Box { w: .Hug, style: st.badge_p2p }) { mut v =>
-                        v.text("att-$idx-$ai", "FILE: ${att.name}$size_lbl", st.badge_p2p)
-                    }
-                }
+            v.col("team-header", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                v.text("team-name", name, st.title)
+                v.describe_heading()
+                if !about.is_empty() { v.text_box("team-desc", about, .Fill, .Hug, st.small) }
             }
         }
 
-        // Interactive Reactions + Thread Footer Row
-        if !p.deleted {
-            v.row("actions-$idx", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                let has_like = false
-                for ri in 0..p.reactions.len() {
-                    let r = p.reactions[ri]
-                    if r.key == "like" { has_like = true }
-                    let r_st = if r.reacted_by_me { st.btn_pill_active } else { st.btn_pill }
-                    let glyph = ui_reaction_label(r.key)
-                    v.button_box(
-                        "react-$idx-${r.key}",
-                        "$glyph ${r.count}",
-                        .Hug,
-                        .Fixed { pt: 28.0 },
-                        r_st,
-                        .ToggleReaction { post_idx: idx, key: r.key.clone() },
-                    )
-                }
-                if !has_like {
-                    v.button_box(
-                        "react-$idx-like",
-                        "+1 Like",
-                        .Hug,
-                        .Fixed { pt: 28.0 },
-                        st.btn_pill,
-                        .ToggleReaction { post_idx: idx, key: "like" },
-                    )
-                }
+        v.row("btn-search", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: st.btn_outline, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.on_click(.OpenSearch)
+            v.describe_label("Search")
+            draw_icon(s, mut v, "icon", .Search, .Muted)
+            v.text("label", "Search", st.muted)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            draw_keys(st, mut v, "keys", "Ctrl+K")
+        }
 
-                v.spacer("sp-$idx", .Fill, .Fixed { pt: 1.0 })
-
-                let thread_lbl = if p.replies.len() == 1u64 {
-                    "1 reply · Open Thread"
-                } else {
-                    "${p.replies.len()} replies · Open Thread"
+        if s.view == .Chats {
+            draw_chat_list(s, c, st, mut v)
+        } else {
+        v.col("channels", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            v.row("channels-head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text("channels-title", "Channels", st.small_strong)
+            }
+            v.scroll("chan-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                if chans.is_empty() {
+                    v.text_box("no-channels", "This team has no channels you can see.", .Fill, .Hug, st.small)
                 }
-                v.button_box("open-thread-$idx", thread_lbl, .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .OpenThread { idx })
+                for i in 0..chans.len() { draw_channel(s, c, st, i, chans[i], mut v) }
+            }
+        }
+        }
 
-                if p.sender_id == s.me.id {
-                    v.button_box("delete-post-$idx", "Delete", .Hug, .Fixed { pt: 28.0 }, st.btn_danger, .DeletePost { post_idx: idx })
+        let open = s.popup == .StatusMenu
+        v.row("btn-status", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center, style: if open { st.list_row_active } else { st.list_row }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.on_click(.ToggleStatusMenu)
+            v.describe_label("${s.me.display_name}, ${s.me.presence.label()}. Change status")
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+            draw_avatar(mut v, "avatar", s.me.id, s.me.display_name, 34.0)
+            v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("me-name", s.me.display_name, st.strong)
+                v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_presence_dot(c, mut v, "dot", s.me.presence)
+                    v.text("status-label", s.me.presence.label(), st.small)
+                }
+            }
+            draw_icon(s, mut v, "chevron", .Chevron, .Muted)
+        }
+    }
+}
+
+/// Status choices, shown just above the user card.
+priv fn draw_status_menu(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    let place = v.style(ui.Style { overlay: true, blocks_input: true, pad: ui.Insets { left: RAIL_W + 12.0, top: 0.0, right: 0.0, bottom: 72.0 } })
+    v.col("status-menu", ui.Box { w: .Fill, h: .Fill, justify: .End, style: place }) { mut v =>
+        v.on_click(.ClosePopup)
+        v.describe_label("Close status menu")
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePopup)
+        v.col("status-panel", ui.Box { w: .Fixed { pt: SIDEBAR_W - 24.0 }, h: .Hug, style: st.menu }) { mut v =>
+            for status in [
+                bloodyteams.model.PresenceStatus.Available,
+                bloodyteams.model.PresenceStatus.Busy,
+                bloodyteams.model.PresenceStatus.DoNotDisturb,
+                bloodyteams.model.PresenceStatus.BeRightBack,
+                bloodyteams.model.PresenceStatus.Away,
+                bloodyteams.model.PresenceStatus.Offline,
+            ] {
+                let current = status == s.me.presence
+                v.row("status-${status.as_api_str()}", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 11.0, align: .Center, style: if current { st.list_row_active } else { st.list_row } }) { mut v =>
+                    v.on_click(.SetPresence { status })
+                    v.describe_label(status.label())
+                    v.describe(if current { ui.CHECKED } else { 0u8 }, "")
+                    draw_presence_dot(c, mut v, "dot", status)
+                    v.text("label", status.label(), st.body)
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    if current { draw_icon(s, mut v, "check", .Check, .Bright, 16.0) }
                 }
             }
         }
     }
 }
 
-/// Center column: Channel Header + Error Banner + New Post Composer + Scrollable Post Feed + Vim Status Bar.
-priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
-    let (ch_title, ch_desc) = match s.current_channel() {
-        .Some(ch) => {
-            let tag = match ch.kind {
-                .Standard => "# ${ch.display_name}"
-                .Private => "# ${ch.display_name} [private]"
-                .Shared => "# ${ch.display_name} [shared]"
-            }
-            (tag, ch.description.clone())
-        }
-        .None => ("No Channel Selected", "Pick a Team and Channel from the sidebar")
+// --- Posts ---
+
+priv fn draw_priority(s: AppState, c: CrimsonColors, mut v: ui.View<Msg>, importance: bloodyteams.model.PostImportance) {
+    let (label, bg, fg, icon, tint) = match importance {
+        .Normal => return
+        .High => ("High", c.amber_tint, c.amber, Icon.ArrowUp, Tint.Amber)
+        .Urgent => ("Urgent", c.crimson, c.on_crimson, Icon.Warning, Tint.Bright)
     }
+    let box_st = v.style(ui.Style { bg: .Some(bg), radius: 5.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 7.0, bottom: 0.0 } })
+    let text_st = v.style(ui.Style { font: font(SMALL_PT, ui.FACE_SEMIBOLD), color: .Some(fg) })
+    v.row("priority", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 3.0, align: .Center, style: box_st }) { mut v =>
+        draw_icon(s, mut v, "icon", icon, tint, 14.0)
+        v.text("label", label, text_st)
+    }
+}
+
+priv fn draw_attachment(s: AppState, st: UiStyles, ai: u64, att: bloodyteams.model.Attachment, mut v: ui.View<Msg>) {
+    v.row("file-$ai", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: st.card }) { mut v =>
+        draw_icon(s, mut v, "icon", .Document, .Muted)
+        v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("name", att.name, st.label)
+            if att.size_bytes > 0 { v.text("size", bloodyteams.model.format_bytes(att.size_bytes), st.small) }
+        }
+        if is_openable_url(att.url) {
+            icon_button(s, mut v, "btn-open-file", "Open ${att.name} in your browser", .Open, .Bright, 40.0, st.btn_icon, .OpenAttachment { url: att.url.clone() })
+        }
+    }
+}
+
+/// Reaction pill: emote and count, highlighted when it includes the current user.
+/// Clicking it adds or removes the current user's own reaction by sending `msg`.
+priv fn draw_reaction(s: AppState, st: UiStyles, idx: u64, r: bloodyteams.model.Reaction, mut v: ui.View<Msg>, move msg: Msg) {
+    let emote = bloodyteams.model.emote_index(s.emotes, r.key)
+    let name = match emote {
+        .Some(e) => s.emotes[e].name.clone()
+        .None => r.key.clone()
+    }
+    let spoken = if r.reacted_by_me { "$name, ${r.count}, including you" } else { "$name, ${r.count}" }
+    v.row("react-$idx-${r.key}", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, style: if r.reacted_by_me { st.pill_mine } else { st.pill } }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(spoken)
+        v.describe(if r.reacted_by_me { ui.CHECKED } else { 0u8 }, "")
+        let text = if r.reacted_by_me { st.pill_mine_text } else { st.pill_text }
+        match emote {
+            .Some(e) => draw_emote(s, st, mut v, "emote", e, 18.0)
+            .None => v.text("key", r.key, text)
+        }
+        v.text("count", "${r.count}", text)
+    }
+}
+
+/// Reactions, add-reaction button, and the thread link under a post.
+/// The newest reply, shown under its post so the feed reads without opening each thread.
+priv fn draw_last_reply(s: AppState, st: UiStyles, idx: u64, rep: bloodyteams.model.Reply, text_w: f32, mut v: ui.View<Msg>) {
+    v.row("last-reply-$idx", ui.Box { w: .Fill, h: .Hug, max_w: READING_W, gap: 10.0, style: st.btn_quiet, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.on_click(.OpenThread { idx })
+        v.describe_label("Latest reply by ${rep.sender_name}, open thread")
+        draw_avatar(mut v, "avatar", rep.sender_id, rep.sender_name, 28.0)
+        v.col("reply", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("author", rep.sender_name, st.strong)
+                v.text("time", bloodyteams.model.format_time(rep.created_at), st.small)
+            }
+            // The thread has the full text of a long one
+            draw_message(s, st, mut v, "body", bloodyteams.model.one_line(rep.body_text, 200u64), text_w - 54.0)
+        }
+    }
+}
+
+priv fn draw_post_footer(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model.Post, text_w: f32, mut v: ui.View<Msg>) {
+    v.row("actions-$idx", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let shown = std.num.min<u64>(p.reactions.len(), 8u64)
+        for ri in 0..shown {
+            draw_reaction(s, st, idx, p.reactions[ri], mut v, .ToggleReaction { post_idx: idx, key: p.reactions[ri].key.clone() })
+        }
+        if p.reactions.len() > shown {
+            v.text("more-$idx", "+${p.reactions.len() - shown} more", st.small)
+        }
+        v.row("add-reaction-$idx", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st.pill_add }) { mut v =>
+            v.on_click(.OpenReactions { post_idx: idx })
+            v.describe_label("Add a reaction")
+            draw_icon(s, mut v, "icon", .EmojiAdd, .Muted)
+        }
+        let count = p.replies.len()
+        v.row("open-thread-$idx", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, style: st.btn_quiet }) { mut v =>
+            v.on_click(.OpenThread { idx })
+            if count == 0 {
+                v.describe_label("Reply")
+                draw_icon(s, mut v, "icon", .Reply, .Red)
+                v.text("label", "Reply", st.link)
+            } else {
+                let label = if count == 1 { "1 reply" } else { "$count replies" }
+                v.describe_label("$label, open thread")
+                draw_icon(s, mut v, "icon", .Comment, .Red)
+                v.text("label", label, st.link)
+            }
+        }
+    }
+    if p.last_reply() is .Some(rep) { draw_last_reply(s, st, idx, rep, text_w, mut v) }
+    if s.popup == (Popup.Reactions { post_id: p.id.clone() }) {
+        draw_emote_picker(s, st, mut v, "reaction-picker", "Pick a reaction", 12u64) { key =>
+            Msg.PickReaction { post_idx: idx, key: key.clone() }
+        }
+    }
+}
+
+priv fn draw_post(s: AppState, c: CrimsonColors, st: UiStyles, idx: u64, p: bloodyteams.model.Post, text_w: f32, mut v: ui.View<Msg>) {
+    let selected = idx == s.selected_post
+    let hovered = v.hover_within(ui.key("root").child("workspace").child("feed-col").child("post-scroll").child("post-$idx"))
+
+    v.row("post-$idx", ui.Box { w: .Fill, h: .Hug, gap: 13.0, style: if selected { st.post_active } else { st.post } }) { mut v =>
+        v.on_click(.SelectPost { idx })
+        v.describe_label("Post by ${p.sender_name}. ${p.subject}")
+        v.describe(if selected { ui.SELECTED } else { 0u8 }, "")
+        let bar = v.style(ui.Style { bg: .Some(if selected { c.crimson } else { ui.Color.clear() }), radius: 1.5 })
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar })
+        draw_avatar(mut v, "avatar", p.sender_id, p.sender_name, 36.0)
+
+        v.col("content-$idx", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("head-$idx", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.text("author", p.sender_name, st.strong)
+                v.text("time", bloodyteams.model.format_time(p.created_at), st.small)
+                if p.edited_at.is_some() && !p.deleted { v.text("edited", "Edited", st.small) }
+                if !p.deleted { draw_priority(s, c, mut v, p.importance) }
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                if (selected || hovered) && !p.deleted {
+                    v.row("tools-$idx", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, style: st.toolbar }) { mut v =>
+                        icon_button(s, mut v, "tool-react-$idx", "Add a reaction", .EmojiAdd, .Bright, 32.0, st.btn_icon, .OpenReactions { post_idx: idx })
+                        icon_button(s, mut v, "tool-reply-$idx", "Reply", .Reply, .Bright, 32.0, st.btn_icon, .OpenThread { idx })
+                        if p.sender_id == s.me.id {
+                            icon_button(s, mut v, "delete-post-$idx", "Delete post", .Delete, .Red, 32.0, st.btn_icon, .AskDeletePost { post_idx: idx })
+                        }
+                    }
+                }
+            }
+            if p.deleted {
+                v.text("deleted", "This post was deleted.", st.muted)
+                return
+            }
+            v.col("text", ui.Box { w: .Fill, h: .Hug, max_w: READING_W, gap: 4.0 }) { mut v =>
+                if !p.subject.is_empty() { v.text_box("subject", p.subject, .Fill, .Hug, st.subject) }
+                draw_message(s, st, mut v, "body", p.body_text, text_w)
+            }
+            if !p.attachments.is_empty() {
+                v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                    for ai in 0..p.attachments.len() { draw_attachment(s, st, ai, p.attachments[ai], mut v) }
+                }
+            }
+            draw_post_footer(s, st, idx, p, text_w, mut v)
+        }
+    }
+}
+
+// --- Feed column ---
+
+priv fn draw_composer(s: AppState, st: UiStyles, text_w: f32, mut v: ui.View<Msg>) {
+    v.col("new-post-wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 4.0 } }) { mut v =>
+        v.col("new-post-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st.composer }) { mut v =>
+            let channel = match s.current_channel() {
+                .Some(ch) => ch.display_name
+                .None => "this channel"
+            }
+            v.text("composer-title", "New post in $channel", st.title)
+            v.describe_heading()
+
+            v.text("subject-label", "Subject (optional)", st.label)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.field }
+            v.field("post-subject-field", "Add a subject", s.draft_subject, spec) { move txt =>
+                Msg.PostSubjectChanged { text: move txt }
+            }
+            v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SubmitNewPost)
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
+
+            v.text("body-label", "Message", st.label)
+            v.field("post-body-field", "Write a message", s.draft_body, spec) { move txt =>
+                Msg.PostBodyChanged { text: move txt }
+            }
+            v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SubmitNewPost)
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
+
+            draw_emote_preview(s, st, mut v, s.draft_body, text_w)
+            if s.popup == .PostEmotes {
+                draw_emote_picker(s, st, mut v, "emote-picker", "Add an emote", 12u64) { key => Msg.InsertEmote { key: key.clone() } }
+            }
+
+            v.row("composer-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                icon_button(s, mut v, "btn-emote", "Add an emote", .Emoji, .Bright, 36.0, if s.popup == .PostEmotes { st.tool_active } else { st.btn_icon }, .TogglePostEmotes)
+                v.row("importance", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st.segmented }) { mut v =>
+                    v.describe_label("Priority")
+                    choice_button(st, mut v, "imp-normal", "Normal", s.draft_importance == .Normal, .SetPostImportance { importance: .Normal })
+                    choice_button(st, mut v, "imp-high", "High", s.draft_importance == .High, .SetPostImportance { importance: .High })
+                    choice_button(st, mut v, "imp-urgent", "Urgent", s.draft_importance == .Urgent, .SetPostImportance { importance: .Urgent })
+                }
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                text_button(s, mut v, "btn-cancel-post", "Cancel", .None, st.btn_outline, st.strong, .CancelNewPostComposer)
+                text_button(s, mut v, "btn-publish-post", "Publish post", .None, st.btn_primary, st.btn_primary_text, .SubmitNewPost)
+            }
+        }
+    }
+}
+
+/// Shows how a draft with emotes will look, because the text field can only show `:codes:`.
+priv fn draw_emote_preview(s: AppState, st: UiStyles, mut v: ui.View<Msg>, draft: str, text_w: f32) {
+    let shown = bloodyteams.model.expand_shortcodes(draft)
+    let has_emote = for p in bloodyteams.model.split_emotes(s.emotes, shown) {
+        if p is .Emote { .. } { break true }
+    } else { false }
+    if !has_emote { return }
+    v.col("preview", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("preview-label", "Preview", st.small)
+        draw_message(s, st, mut v, "preview-text", shown, text_w)
+    }
+}
+
+priv fn draw_error_banner(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    v.row("error-banner", ui.Box { w: .Fill, h: .Hug, min_h: 52.0, gap: 12.0, align: .Center, style: st.banner }) { mut v =>
+        draw_icon(s, mut v, "icon", .Warning, .Red)
+        v.text_box("error-text", s.error_banner, .Fill, .Hug, st.banner_text)
+        v.describe_live_polite()
+        if s.failed_effect.is_some() {
+            text_button(s, mut v, "btn-try-again", "Try again", .None, st.btn_outline, st.strong, .RetryFailed)
+        }
+        icon_button(s, mut v, "btn-dismiss-error", "Dismiss", .Close, .Bright, 36.0, st.btn_icon, .DismissError)
+    }
+}
+
+priv fn draw_empty_feed(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    v.col("empty-feed", ui.Box { w: .Fill, h: .Fill, min_h: 280.0, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        draw_icon(s, mut v, "icon", .Empty, .Muted, 40.0)
+        match s.current_channel() {
+            .Some(ch) => {
+                v.text("empty-title", "No posts in ${ch.display_name} yet", st.subject)
+                v.text("empty-hint", "Start the first conversation here.", st.muted)
+                if !s.composer_open {
+                    text_button(s, mut v, "btn-first-post", "New post", .Some(.Compose), st.btn_primary, st.btn_primary_text, .ToggleNewPostComposer)
+                }
+            }
+            .None => {
+                v.text("empty-title", "Nothing to show yet", st.subject)
+                v.text("empty-hint", "Pick a channel from the list to read its posts.", st.muted)
+            }
+        }
+    }
+}
+
+priv fn draw_bottom_bar(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    v.rect("bottom-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+    if !s.vim.enabled {
+        v.row("status-line", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 16.0, align: .Center, style: st.bottom_bar }) { mut v =>
+            v.text("status-text", s.status_line(), st.small)
+            v.describe_live_polite()
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            draw_key_hint(st, mut v, "hint-search", "Ctrl+K", "Search")
+            draw_key_hint(st, mut v, "hint-settings", "Ctrl+,", "Settings")
+        }
+        return
+    }
+
+    let (mode_bg, mode_fg) = vim_mode_color(c, s.vim.mode)
+    let pill = v.style(ui.Style { bg: .Some(mode_bg), radius: 5.0, pad: ui.Insets.xy(8.0, 2.0) })
+    let pill_text = v.style(ui.Style { color: .Some(mode_fg), font: font(SMALL_PT, ui.FACE_BOLD) })
+    v.row("vim-bar", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 12.0, align: .Center, style: st.bottom_bar }) { mut v =>
+        v.row("vim-mode-pill", ui.Box { w: .Hug, h: .Hug, style: pill }) { mut v => v.text("vim-mode", s.vim.mode.badge(), pill_text) }
+        if s.vim.mode == .Command {
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: st.search_field, font: .Some(font(13.0, ui.FACE_MONO)) }
+            v.field("vim-cmd-field", "Command, such as ch general", s.vim.command_buf, spec) { move txt =>
+                Msg.VimCommandChanged { text: move txt }
+            }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitVimCommand)
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
+            text_button(s, mut v, "btn-run-cmd", "Run", .None, st.btn_outline, st.strong, .SubmitVimCommand, 28.0)
+            return
+        }
+        v.text("vim-pane", s.vim.pane.label(), st.small_strong)
+        let pending = s.vim.pending_display()
+        if !pending.is_empty() { v.text("vim-pending", pending, st.small_red) }
+        v.text("status-text", s.status_line(), st.small)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        draw_key_hint(st, mut v, "hint-move", "j k", "Move")
+        draw_key_hint(st, mut v, "hint-command", ":", "Command")
+        draw_key_hint(st, mut v, "hint-help", "?", "Shortcuts")
+    }
+}
+
+priv fn draw_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
     let posts = s.active_posts()
+    // Space left for text once every fixed column, gap, and margin is taken out
+    let drawer_w = if s.drawer == .Closed { 0.0 } else { DRAWER_W }
+    let feed_w = v.width() - RAIL_W - SIDEBAR_W - drawer_w
+    let text_w = std.num.clamp<f32>(feed_w - 97.0, 160.0, READING_W)
 
-    v.col("feed-col", ui.Box { w: .Fill, h: .Fill, style: st.feed_bg }) { mut v =>
-        // Channel Header Bar
-        v.row("feed-header", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st.header_bar }) { mut v =>
-            v.col("ch-meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                v.text("ch-name", ch_title, st.text_title)
-                if !ch_desc.is_empty() {
-                    v.text("ch-desc", ch_desc, st.text_muted)
+    v.col("feed-col", ui.Box { w: .Fill, h: .Fill, style: st.feed }) { mut v =>
+        v.row("feed-header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            v.col("ch-meta", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                match s.current_channel() {
+                    .Some(ch) => {
+                        v.row("ch-title", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("ch-name", ch.display_name, st.title)
+                            v.describe_heading()
+                            match ch.kind {
+                                .Standard => ()
+                                .Private => draw_icon(s, mut v, "kind", .Lock, .Muted, 16.0)
+                                .Shared => draw_icon(s, mut v, "kind", .SharedChannel, .Muted, 16.0)
+                            }
+                        }
+                        if !ch.description.is_empty() { v.text("ch-desc", ch.description, st.small) }
+                    }
+                    .None => v.text("ch-name", "No channel selected", st.title)
                 }
             }
-            v.button_box("btn-search", "Search (/)", .Hug, .Fixed { pt: 32.0 }, st.btn_ghost, .OpenSearch)
-            v.button_box("btn-p2p", "P2P Share", .Hug, .Fixed { pt: 32.0 }, st.btn_ghost, .ToggleP2pDrawer)
-            v.button_box("btn-new-post", "+ New Post", .Hug, .Fixed { pt: 32.0 }, st.btn_crimson, .ToggleNewPostComposer)
+            text_button(s, mut v, "btn-new-post", "New post", .Some(.Compose), st.btn_primary, st.btn_primary_text, .ToggleNewPostComposer)
         }
+        v.rect("header-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
 
-        // Error Banner (shown cleanly on HTTP 401/404/429/500 or validation errors)
-        if !s.error_banner.is_empty() {
-            v.row("error-banner", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
-                v.row("error-box", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st.error_banner }) { mut v =>
-                    v.text("error-text", "[!] ${s.error_banner}", st.text_body)
-                    v.spacer("err-sp", .Fill, .Fixed { pt: 1.0 })
-                    v.button_box("btn-dismiss-error", "Dismiss", .Hug, .Fixed { pt: 26.0 }, st.btn_ghost, .DismissError)
+        if !s.error_banner.is_empty() { draw_error_banner(s, st, mut v) }
+        if s.composer_open { draw_composer(s, st, text_w, mut v) }
+
+        v.scroll("post-scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            if posts.is_empty() { draw_empty_feed(s, st, mut v) }
+            let day = ""
+            for i in 0..posts.len() {
+                let this_day = bloodyteams.model.format_day(posts[i].created_at)
+                if !this_day.is_empty() && this_day != day {
+                    v.row("day-$i", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("day", this_day, st.small_strong)
+                        v.rect("day-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+                    }
+                    day = this_day
                 }
+                draw_post(s, c, st, i, posts[i], text_w, mut v)
             }
         }
+        draw_bottom_bar(s, c, st, mut v)
+    }
+}
 
-        // Expandable New Post Composer (Subject + Body + Importance)
-        if s.composer_open {
-            v.col("new-post-wrap", ui.Box { w: .Fill, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
-                v.col("new-post-card", ui.Box { w: .Fill, gap: 8.0, style: st.composer_card }) { mut v =>
-                    v.text("composer-title", "Create New Channel Post", st.text_section)
-                    let subj_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: st.input_field_active }
-                    v.field("post-subject-field", "Post Subject (title)...", s.draft_subject, subj_spec) { move txt =>
-                        Msg.PostSubjectChanged { text: move txt }
-                    }
-                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
-                    let body_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.input_field }
-                    v.field("post-body-field", "Write your post (Markdown supported)...", s.draft_body, body_spec) { move txt =>
-                        Msg.PostBodyChanged { text: move txt }
-                    }
-                    v.on_key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SubmitNewPost)
-                    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CancelNewPostComposer)
+// --- Right drawer ---
 
-                    v.row("composer-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                        let st_norm = if s.draft_importance == .Normal { st.btn_pill_active } else { st.btn_pill }
-                        let st_high = if s.draft_importance == .High { st.btn_pill_active } else { st.btn_pill }
-                        let st_urg = if s.draft_importance == .Urgent { st.btn_pill_active } else { st.btn_pill }
-                        v.button_box("imp-normal", "Normal", .Hug, .Fixed { pt: 28.0 }, st_norm, .SetPostImportance { importance: .Normal })
-                        v.button_box("imp-high", "High", .Hug, .Fixed { pt: 28.0 }, st_high, .SetPostImportance { importance: .High })
-                        v.button_box("imp-urgent", "Urgent", .Hug, .Fixed { pt: 28.0 }, st_urg, .SetPostImportance { importance: .Urgent })
-                        v.spacer("comp-sp", .Fill, .Fixed { pt: 1.0 })
-                        v.button_box("btn-cancel-post", "Cancel", .Hug, .Fixed { pt: 30.0 }, st.btn_ghost, .CancelNewPostComposer)
-                        v.button_box("btn-publish-post", "Publish Post", .Hug, .Fixed { pt: 30.0 }, st.btn_crimson, .SubmitNewPost)
-                    }
-                }
-            }
+priv fn drawer_head(s: AppState, st: UiStyles, mut v: ui.View<Msg>, title: str) {
+    v.row("drawer-head", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        v.text("drawer-title", title, st.title)
+        v.describe_heading()
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        icon_button(s, mut v, "btn-close-drawer", "Close", .Close, .Bright, 36.0, st.btn_icon, .CloseDrawer)
+    }
+    v.rect("drawer-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+}
+
+priv fn draw_thread(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    drawer_head(s, st, mut v, "Thread")
+    let .Some(post) = s.open_thread_post() else {
+        v.col("no-thread", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(18.0) }) { mut v =>
+            v.text_box("no-thread-text", "This post is no longer available.", .Fill, .Hug, st.muted)
         }
-
-        // Scrollable Posts Feed
-        v.scroll("post-scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
-            if posts.is_empty() {
-                v.text("empty-feed", "No posts in this channel yet. Click '+ New Post' or press 'n' to start a discussion.", st.text_muted)
+        return
+    }
+    let text_w = DRAWER_W - 36.0
+    v.scroll("reply-scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(18.0) }) { mut v =>
+        v.col("thread-parent", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_avatar(mut v, "avatar", post.sender_id, post.sender_name, 32.0)
+                v.text("author", post.sender_name, st.strong)
+                v.text("time", bloodyteams.model.format_time(post.created_at), st.small)
+            }
+            if post.deleted {
+                v.text("deleted", "This post was deleted.", st.muted)
             } else {
-                for i in 0..posts.len() {
-                    draw_post_card(s, st, i, posts[i], mut v)
+                if !post.subject.is_empty() { v.text_box("subject", post.subject, .Fill, .Hug, st.subject) }
+                draw_message(s, st, mut v, "body", post.body_text, text_w)
+            }
+        }
+        v.rect("thread-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+        if post.replies.is_empty() { v.text("no-replies", "No replies yet.", st.muted) }
+        for ri in 0..post.replies.len() {
+            let rep = post.replies[ri]
+            v.row("reply-$ri", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                draw_avatar(mut v, "avatar", rep.sender_id, rep.sender_name, 28.0)
+                v.col("reply-text", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("author", rep.sender_name, st.strong)
+                        v.text("time", bloodyteams.model.format_time(rep.created_at), st.small)
+                    }
+                    if rep.deleted {
+                        v.text("deleted", "This reply was deleted.", st.muted)
+                    } else {
+                        draw_message(s, st, mut v, "body", rep.body_text, text_w - 40.0)
+                    }
                 }
             }
         }
+    }
+    v.rect("reply-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+    v.col("reply-composer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.text("reply-label", "Reply to ${post.sender_name}", st.label)
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st.field }
+        v.field("reply-body-field", "Write a reply", s.reply_draft, spec) { move txt => Msg.ReplyBodyChanged { text: move txt } }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitReply)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
+        draw_emote_preview(s, st, mut v, s.reply_draft, text_w)
+        if s.popup == .ReplyEmotes {
+            draw_emote_picker(s, st, mut v, "emote-picker", "Add an emote", 9u64) { key => Msg.InsertEmote { key: key.clone() } }
+        }
+        v.row("reply-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            icon_button(s, mut v, "btn-emote", "Add an emote", .Emoji, .Bright, 36.0, if s.popup == .ReplyEmotes { st.tool_active } else { st.btn_icon }, .ToggleReplyEmotes)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            text_button(s, mut v, "btn-send-reply", "Send reply", .Some(.Send), st.btn_primary, st.btn_primary_text, .SubmitReply)
+        }
+    }
+}
 
-        // Bottom Vim Status & Ex-Command Bar
-        let mode_bg = vim_mode_color(c, s.vim.mode)
-        let mode_pill_st = v.style(ui.Style {
-            bg: .Some(mode_bg)
-            color: .Some(c.text_primary)
-            radius: 4.0
-            pad: ui.Insets.xy(8.0, 3.0)
-            font: ui.Font { scale: 0.85, face: ui.FACE_BOLD }
-        })
-        v.row("vim-bar", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st.vim_bar }) { mut v =>
-            v.row("vim-mode-pill", ui.Box { w: .Hug, style: mode_pill_st }) { mut v =>
-                v.text("vim-mode", s.vim.mode.badge(), mode_pill_st)
-            }
-            v.text("vim-pane", s.vim.pane.label(), st.text_mono)
-            let pending_str = s.vim.pending_display()
-            if !pending_str.is_empty() {
-                v.text("vim-pending", pending_str, st.text_crimson)
-            }
-            if s.vim.mode == .Command {
-                let cmd_spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: st.input_field_active }
-                v.field("vim-cmd-field", ":team / :ch / :status / :p2p / :help ...", s.vim.command_buf, cmd_spec) { move txt =>
-                    Msg.VimCommandChanged { text: move txt }
+priv fn draw_transfer(s: AppState, c: CrimsonColors, st: UiStyles, ti: u64, mut v: ui.View<Msg>) {
+    let tr = s.p2p_transfers[ti]
+    v.row("xfer-$ti", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 12.0, style: st.card, pad: ui.Insets.all(12.0) }) { mut v =>
+        draw_icon(s, mut v, "way", if tr.incoming { .ArrowDown } else { .ArrowUp }, .Muted)
+        v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("name", tr.filename, st.label)
+            let way = if tr.incoming { "From ${tr.peer_name}" } else { "Sent by you" }
+            v.text("meta", "$way · ${bloodyteams.model.format_bytes(tr.size_bytes)}", st.small)
+            match tr.status {
+                .Offered => v.text("state", "Waiting for them to accept", st.small)
+                .Transferring => {
+                    let part = if tr.size_bytes == 0 { 0.0 } else { std.num.min<f32>(tr.bytes_done.to_f32() / tr.size_bytes.to_f32(), 1.0) }
+                    let track = v.style(ui.Style { bg: .Some(c.raised_strong), radius: 2.0 })
+                    let fill = v.style(ui.Style { bg: .Some(c.text), radius: 2.0 })
+                    v.row("track", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 4.0 }, style: track }) { mut v =>
+                        v.rect("done", ui.Box { w: .Fixed { pt: 280.0 * part }, h: .Fixed { pt: 4.0 }, style: fill })
+                    }
+                    v.text("state", "${(part * 100.0).to_u64()}% sent", st.small)
                 }
-                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitVimCommand)
-                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
-                v.button_box("btn-run-cmd", "Run", .Hug, .Fixed { pt: 28.0 }, st.btn_crimson, .SubmitVimCommand)
-            } else {
-                v.text("vim-status", s.status_notice, st.text_muted)
-                v.spacer("vim-sp", .Fill, .Fixed { pt: 1.0 })
-                v.text("vim-hint", "j/k move · Enter thread · n post · / search · : cmd · ? help", st.text_muted)
+                .Verified => {
+                    v.row("state-row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_icon(s, mut v, "state-icon", .Shield, .Green, 16.0)
+                        v.text("state", "Arrived intact", st.small_green)
+                    }
+                }
+                .Rejected | .Failed => {
+                    let what = if tr.status == .Rejected { "They declined it" } else { "Didn't finish" }
+                    v.row("state-row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        draw_icon(s, mut v, "state-icon", .Failed, .Red, 16.0)
+                        v.text("state", if tr.error_detail.is_empty() { what } else { "$what: ${tr.error_detail}" }, st.small_red)
+                    }
+                }
             }
         }
     }
 }
 
-/// Right contextual drawer: either Post Thread (parent + replies + reply composer) or P2P File Sharing.
-priv fn draw_right_drawer(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+priv fn draw_drawer(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
     if s.drawer == .Closed { return }
+    v.rect("drawer-edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st.line })
+    v.col("right-drawer", ui.Box { w: .Fixed { pt: DRAWER_W - 1.0 }, h: .Fill, style: st.drawer }) { mut v =>
+        draw_thread(s, st, mut v)
+    }
+}
 
-    v.col("right-drawer", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 10.0, style: st.drawer_bg }) { mut v =>
-        match s.drawer {
-            .Thread => {
-                v.row("drawer-head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    v.text("drawer-title", "Post Thread", st.text_title)
-                    v.spacer("dr-sp", .Fill, .Fixed { pt: 1.0 })
-                    v.button_box("btn-close-drawer", "Close", .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .CloseDrawer)
+// --- Direct messages ---
+
+/// Message text without its emotes, for the one-line preview. A message of only emotes shows their
+/// names instead.
+priv fn plain_preview(s: AppState, text: str) -> str {
+    let words = ""
+    let names: Vec<str> = []
+    for p in bloodyteams.model.split_emotes(s.emotes, text) {
+        match p {
+            .Text { text } => words.push(text)
+            .Emote { idx } => names.push(s.emotes[idx].name.clone())
+        }
+    }
+    if words.trim().is_empty() { std.text.join(names, ", ") } else { words.trim().replace("  ", " ") }
+}
+
+/// Avatar for a chat: the other person, or a people icon for a group.
+priv fn draw_chat_avatar(s: AppState, c: CrimsonColors, mut v: ui.View<Msg>, chat: bloodyteams.model.Chat, size: f32) {
+    if chat.other_member(s.me.id) is .Some(m) {
+        draw_avatar(mut v, "avatar", m.id, m.display_name, size)
+        return
+    }
+    let round = v.style(ui.Style { bg: .Some(c.raised_strong), radius: size * 0.5 })
+    v.row("avatar", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: round }) { mut v =>
+        draw_icon(s, mut v, "icon", .Team, .Bright)
+    }
+}
+
+priv fn draw_chat_list(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    v.scroll("chat-scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+        if !s.chats_error.is_empty() {
+            v.col("chats-error", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.text_box("text", s.chats_error, .Fill, .Hug, st.muted)
+                text_button(s, mut v, "btn-reload-chats", "Try again", .None, st.btn_outline, st.strong, .ReloadChats)
+            }
+        } else if s.chats.is_empty() {
+            v.text_box("no-chats", "No chats yet. Start one with the button above.", .Fill, .Hug, st.muted)
+        }
+        for i in 0..s.chats.len() {
+            let chat = s.chats[i]
+            let active = i == s.selected_chat
+            let unread = chat.is_unread(s.me.id)
+            let title = chat.title(s.me.id)
+            let preview = plain_preview(s, chat.last_text)
+            let by_me = !chat.last_text.is_empty() && chat.last_sender_id == s.me.id
+            let line = bloodyteams.model.one_line(if by_me { "You: $preview" } else { preview }, 22u64)
+            let name = v.style(ui.Style { font: font(BODY_PT, if unread { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), color: .Some(c.text) })
+            v.row("chat-$i", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: 10.0, align: .Center, style: if active { st.list_row_active } else { st.list_row }, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.SelectChat { idx: i })
+                v.describe_label(if unread { "$title, unread" } else { title })
+                v.describe(if active { ui.SELECTED } else { 0u8 }, "")
+                draw_chat_avatar(s, c, mut v, chat, 36.0)
+                v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("name", bloodyteams.model.one_line(title, 20u64), name)
+                    if !line.is_empty() { v.text("last", line, st.small) }
                 }
-
-                match s.open_thread_post() {
-                    .Some(post) => {
-                        v.col("thread-parent", ui.Box { w: .Fill, gap: 4.0, style: st.post_card_selected }) { mut v =>
-                            let subj = if post.subject.is_empty() { "Channel Post" } else { post.subject.clone() }
-                            v.text("tp-subj", subj, st.text_post_subject)
-                            v.text("tp-author", "${post.sender_name} · ${bloodyteams.model.format_timestamp_short(post.created_at)}", st.text_muted)
-                            v.text("tp-body", post.body_text, st.text_body)
-                        }
-
-                        v.text("replies-hdr", "REPLIES (${post.replies.len()})", st.text_section)
-                        v.scroll("reply-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                            if post.replies.is_empty() {
-                                v.text("no-replies", "No replies yet. Add the first reply below.", st.text_muted)
-                            } else {
-                                for ri in 0..post.replies.len() {
-                                    let rep = post.replies[ri]
-                                    v.col("reply-$ri", ui.Box { w: .Fill, gap: 4.0, style: st.reply_card }) { mut v =>
-                                        v.text("rep-meta-$ri", "${rep.sender_name} · ${bloodyteams.model.format_timestamp_short(rep.created_at)}", st.text_muted)
-                                        v.text("rep-body-$ri", rep.body_text, st.text_body)
-                                    }
-                                }
-                            }
-                        }
-
-                        v.col("reply-composer", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                            let rspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: st.input_field }
-                            v.field("reply-body-field", "Reply to this post...", s.reply_draft, rspec) { move txt =>
-                                Msg.ReplyBodyChanged { text: move txt }
-                            }
-                            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitReply)
-                            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
-                            v.button_box("btn-send-reply", "Send Reply", .Fill, .Fixed { pt: 32.0 }, st.btn_crimson, .SubmitReply)
-                        }
-                    }
-                    .None => {
-                        v.text("no-thread", "Select a post to inspect its thread.", st.text_muted)
-                    }
+                if unread {
+                    let dot = v.style(ui.Style { bg: .Some(c.crimson), radius: 4.0 })
+                    v.rect("unread", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
                 }
             }
-            .P2p => {
-                v.row("drawer-head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    v.text("drawer-title", "P2P Share (BTP2)", st.text_title)
-                    v.spacer("dr-sp", .Fill, .Fixed { pt: 1.0 })
-                    v.button_box("btn-close-drawer", "Close", .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .CloseDrawer)
-                }
-                v.text("p2p-sub", "Direct TCP + SHA-256 chunk verification · LAN peers", st.text_muted)
-                v.text("peers-hdr", "LAN PEERS (${s.p2p_peers.len()})", st.text_section)
-                for pi in 0..s.p2p_peers.len() {
-                    let peer = s.p2p_peers[pi]
-                    v.row("peer-$pi", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: st.reply_card }) { mut v =>
-                        v.col("peer-info-$pi", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                            v.text("peer-name-$pi", peer.display_name, st.text_post_subject)
-                            v.text("peer-addr-$pi", "${peer.address}:${peer.tcp_port}", st.text_mono)
-                        }
-                        v.button_box("p2p-send-$pi", "Send File", .Hug, .Fixed { pt: 28.0 }, st.btn_crimson, .P2pSendToPeer { peer_idx: pi })
-                    }
-                }
-
-                v.text("xfers-hdr", "TRANSFERS (${s.p2p_transfers.len()})", st.text_section)
-                v.scroll("xfer-scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                    for ti in 0..s.p2p_transfers.len() {
-                        let tr = s.p2p_transfers[ti]
-                        v.col("xfer-$ti", ui.Box { w: .Fill, gap: 3.0, style: st.reply_card }) { mut v =>
-                            v.text("xfer-name-$ti", tr.filename, st.text_post_subject)
-                            v.text("xfer-meta-$ti", "${tr.peer_name} · ${bloodyteams.model.format_bytes(tr.size_bytes)}", st.text_muted)
-                            v.row("xfer-pill-$ti", ui.Box { w: .Hug, style: st.badge_p2p }) { mut v =>
-                                v.text("xfer-hash-$ti", "${tr.status.label()} · ${tr.sha256_short}", st.badge_p2p)
-                            }
-                        }
-                    }
-                }
-            }
-            .Closed => ()
         }
     }
 }
 
-/// Modal overlay for Universal Fuzzy Search across Teams, Channels, Posts, Replies, Users, and Files.
-priv fn draw_search_modal(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
-    v.col("search-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.modal_backdrop }) { mut v =>
-        v.col("search-panel", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fixed { pt: 480.0 }, gap: 10.0, style: st.modal_panel }) { mut v =>
-            v.row("search-head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.text("search-title", "Universal Fuzzy Search", st.text_title)
-                v.spacer("sh-sp", .Fill, .Fixed { pt: 1.0 })
-                v.button_box("btn-close-search", "Close (Esc)", .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .CloseModal)
+priv fn draw_chat_message(s: AppState, st: UiStyles, mi: u64, chat: bloodyteams.model.Chat, text_w: f32, mut v: ui.View<Msg>) {
+    let m = chat.messages[mi]
+    // Consecutive messages from one person share a single avatar and name
+    let first = mi == 0 || chat.messages[mi - 1].sender_id != m.sender_id
+    v.row("msg-$mi", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 12.0, top: if first { 12.0 } else { 2.0 }, right: 12.0, bottom: 2.0 } }) { mut v =>
+        if first {
+            draw_avatar(mut v, "avatar", m.sender_id, m.sender_name, 36.0)
+        } else {
+            v.spacer("avatar-gap", .Fixed { pt: 36.0 }, .Fixed { pt: 1.0 })
+        }
+        v.col("content-$mi", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            if first {
+                v.row("by", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("author", if m.sender_id == s.me.id { "You" } else { m.sender_name }, st.strong)
+                    v.text("time", bloodyteams.model.format_time(m.created_at), st.small)
+                }
             }
-
-            let qspec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: st.input_field_active }
-            v.field("search-input", "Search teams, #channels, posts, @users, files ('exact, !exclude)...", s.search_query, qspec) { move txt =>
-                Msg.SearchQueryChanged { text: move txt }
+            if m.deleted {
+                v.text("deleted", "This message was deleted.", st.muted)
+                return
             }
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SelectSearchHit { idx: s.search_selected })
-            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
-
-            // Category filter pills
-            v.row("search-filters", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                let f_all = if s.search_filter == .All { st.btn_pill_active } else { st.btn_pill }
-                let f_teams = if s.search_filter == .Teams { st.btn_pill_active } else { st.btn_pill }
-                let f_chans = if s.search_filter == .Channels { st.btn_pill_active } else { st.btn_pill }
-                let f_posts = if s.search_filter == .Posts { st.btn_pill_active } else { st.btn_pill }
-                let f_users = if s.search_filter == .Users { st.btn_pill_active } else { st.btn_pill }
-                let f_files = if s.search_filter == .Files { st.btn_pill_active } else { st.btn_pill }
-                v.button_box("filter-all", "All", .Hug, .Fixed { pt: 26.0 }, f_all, .SetSearchFilter { filter: .All })
-                v.button_box("filter-teams", "Teams", .Hug, .Fixed { pt: 26.0 }, f_teams, .SetSearchFilter { filter: .Teams })
-                v.button_box("filter-channels", "Channels", .Hug, .Fixed { pt: 26.0 }, f_chans, .SetSearchFilter { filter: .Channels })
-                v.button_box("filter-posts", "Posts", .Hug, .Fixed { pt: 26.0 }, f_posts, .SetSearchFilter { filter: .Posts })
-                v.button_box("filter-users", "Users", .Hug, .Fixed { pt: 26.0 }, f_users, .SetSearchFilter { filter: .Users })
-                v.button_box("filter-files", "Files", .Hug, .Fixed { pt: 26.0 }, f_files, .SetSearchFilter { filter: .Files })
+            v.col("text", ui.Box { w: .Fill, h: .Hug, max_w: READING_W }) { mut v => draw_message(s, st, mut v, "body", m.body_text, text_w) }
+            if !m.reactions.is_empty() {
+                v.row("reactions-$mi", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    for ri in 0..std.num.min<u64>(m.reactions.len(), 8u64) {
+                        draw_reaction(s, st, mi, m.reactions[ri], mut v, .PickMessageReaction { msg_idx: mi, key: m.reactions[ri].key.clone() })
+                    }
+                }
             }
+            if s.popup == (Popup.Reactions { post_id: m.id.clone() }) {
+                draw_emote_picker(s, st, mut v, "reaction-picker", "Pick a reaction", 12u64) { key =>
+                    Msg.PickMessageReaction { msg_idx: mi, key: key.clone() }
+                }
+            }
+        }
+        if !m.deleted {
+            icon_button(s, mut v, "add-reaction-$mi", "Add a reaction", .EmojiAdd, .Muted, 32.0, st.btn_icon, .OpenMessageReactions { msg_idx: mi })
+        }
+    }
+}
 
-            let stats = s.search_index.last_stats
-            v.text(
-                "search-stats",
-                "${stats.hits_returned} hits · ${stats.total_docs} indexed · ${stats.bitmask_rejected} bitmask-pruned · ${stats.dp_scored} DP-scored",
-                st.text_mono,
-            )
+/// Files exchanged with the other person in this chat, placed after message `after`. With
+/// `after` empty, those whose message isn't loaded.
+priv fn draw_chat_files(s: AppState, c: CrimsonColors, st: UiStyles, chat: bloodyteams.model.Chat, after: str, mut v: ui.View<Msg>) {
+    let .Some(other) = chat.other_member(s.me.id) else { return }
+    for ti in 0..s.p2p_transfers.len() {
+        let tr = s.p2p_transfers[ti]
+        if tr.peer_id != other.id { continue }
+        let placed = for m in chat.messages {
+            if m.id == tr.after_message_id { break true }
+        } else { false }
+        let here = if after.is_empty() { !placed } else { tr.after_message_id == after }
+        if !here { continue }
+        v.row("file-row-$ti", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 60.0, top: 8.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+            draw_transfer(s, c, st, ti, mut v)
+        }
+    }
+}
 
-            // Ranked result rows
-            v.scroll("search-results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                if s.search_hits.is_empty() {
-                    v.text("search-empty", "No matching Teams, Channels, Posts, Users, or Files.", st.text_muted)
+priv fn draw_chat_composer(s: AppState, st: UiStyles, chat: bloodyteams.model.Chat, title: str, text_w: f32, mut v: ui.View<Msg>) {
+    v.rect("composer-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+    v.col("chat-composer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 12.0 } }) { mut v =>
+        draw_emote_preview(s, st, mut v, s.chat_draft, text_w)
+        if s.popup == .ChatEmotes {
+            draw_emote_picker(s, st, mut v, "emote-picker", "Add an emote", 12u64) { key => Msg.InsertEmote { key: key.clone() } }
+        }
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: st.field }
+        v.field("chat-field", "Message $title", s.chat_draft, spec) { move txt => Msg.ChatDraftChanged { text: move txt } }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendChat)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .VimKey { ch: 27u32, ctrl: false, cmd: false })
+        v.row("chat-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            icon_button(s, mut v, "btn-emote", "Add an emote", .Emoji, .Bright, 36.0, if s.popup == .ChatEmotes { st.tool_active } else { st.btn_icon }, .ToggleChatEmotes)
+            if chat.other_member(s.me.id) is .Some(other) {
+                if s.chat_peer(chat).is_some() {
+                    text_button(s, mut v, "btn-send-file", "Send test file", .Some(.Attach), st.btn_quiet, st.label, .SendFileInChat)
                 } else {
-                    for hi in 0..s.search_hits.len() {
-                        let hit = s.search_hits[hi]
-                        let row_st = if hi == s.search_selected { st.search_row_active } else { st.search_row }
-                        let label = "[${hit.kind.badge()}] ${hit.title} — ${hit.subtitle}"
-                        v.button_box("search-hit-$hi", label, .Fill, .Fixed { pt: 36.0 }, row_st, .SelectSearchHit { idx: hi })
+                    v.text("no-file", "You can send files when ${other.display_name} is on your network.", st.small)
+                }
+            }
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            text_button(s, mut v, "btn-send-chat", "Send", .Some(.Send), st.btn_primary, st.btn_primary_text, .SendChat)
+        }
+    }
+}
+
+priv fn draw_chat(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    let text_w = std.num.clamp<f32>(v.width() - RAIL_W - SIDEBAR_W - 132.0, 160.0, READING_W)
+    v.col("chat-col", ui.Box { w: .Fill, h: .Fill, style: st.feed }) { mut v =>
+        let .Some(chat) = s.current_chat() else {
+            if !s.error_banner.is_empty() { draw_error_banner(s, st, mut v) }
+            v.col("no-chat", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(s, mut v, "icon", .Chat, .Muted, 40.0)
+                v.text("empty-title", "No chat open", st.subject)
+                v.text("empty-hint", "Message someone directly and send them files.", st.muted)
+                text_button(s, mut v, "btn-first-chat", "New chat", .Some(.NewChat), st.btn_primary, st.btn_primary_text, .NewChat)
+            }
+            return
+        }
+        let title = chat.title(s.me.id)
+        v.row("chat-header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            draw_chat_avatar(s, c, mut v, chat, 36.0)
+            v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("chat-title", title, st.title)
+                v.describe_heading()
+                match chat.other_member(s.me.id) {
+                    .Some(m) => {
+                        if s.presence_of(m.id) is .Some(status) {
+                            v.row("presence", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                draw_presence_dot(c, mut v, "dot", status)
+                                v.text("label", status.label(), st.small)
+                            }
+                        }
+                    }
+                    .None => v.text("people", "${chat.members.len()} people", st.small)
+                }
+            }
+        }
+        v.rect("header-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+        if !s.error_banner.is_empty() { draw_error_banner(s, st, mut v) }
+
+        v.scroll("msg-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+            if chat.messages.is_empty() {
+                v.col("empty-chat", ui.Box { w: .Fill, h: .Hug, min_h: 200.0, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                    v.text("empty-title", if chat.loaded { "Say hello to $title" } else { "Messages haven't loaded" }, st.subject)
+                    v.text("empty-hint", if chat.loaded { "Your messages show up here." } else { "Select the chat again to retry." }, st.muted)
+                }
+            }
+            let day = ""
+            for mi in 0..chat.messages.len() {
+                let this_day = bloodyteams.model.format_day(chat.messages[mi].created_at)
+                if !this_day.is_empty() && this_day != day {
+                    v.row("day-$mi", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("day", this_day, st.small_strong)
+                        v.rect("day-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+                    }
+                    day = this_day
+                }
+                draw_chat_message(s, st, mi, chat, text_w, mut v)
+                draw_chat_files(s, c, st, chat, chat.messages[mi].id, mut v)
+            }
+            draw_chat_files(s, c, st, chat, "", mut v)
+        }
+        draw_chat_composer(s, st, chat, title, text_w, mut v)
+        draw_bottom_bar(s, c, st, mut v)
+    }
+}
+
+// --- Dialogs ---
+
+priv fn dialog_head(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, title: str, close_key: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", title, st.dialog_title)
+        v.describe_heading()
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        icon_button(s, mut v, close_key, "Close", .Close, .Bright, 36.0, st.btn_icon, .CloseModal)
+    }
+}
+
+/// Search result title with the matched letters picked out in bold crimson.
+priv fn draw_hit_title(c: CrimsonColors, st: UiStyles, title: str, positions: Vec<u64>, mut v: ui.View<Msg>) {
+    let mark = v.style(ui.Style { font: font(BODY_PT, ui.FACE_BOLD), color: .Some(c.crimson_text) })
+    v.row("title", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        for run in highlight_runs(title, positions) {
+            v.text("run-${run.from}", title[run.from..run.to], if run.matched { mark } else { st.strong })
+        }
+    }
+}
+
+/// A stretch of a title that is entirely matched or entirely unmatched.
+@derive(Copy, Eq, Show)
+pub struct HighlightRun { pub from: u64, pub to: u64, pub matched: bool }
+
+/// Splits `title` at the byte positions a search matched. Falls back to one plain run if any
+/// position is out of range or inside a multi-byte character.
+pub fn highlight_runs(title: str, positions: Vec<u64>) -> Vec<HighlightRun> {
+    let out: Vec<HighlightRun> = []
+    if title.is_empty() { return out }
+    for p in positions {
+        if p >= title.len() || title.byte(p) >= 0x80u8 { return [HighlightRun { from: 0, to: title.len(), matched: false }] }
+    }
+    let from: u64 = 0
+    let on = positions.contains(0u64)
+    for i in 1..title.len() {
+        let hit = positions.contains(i)
+        if hit != on {
+            out.push(HighlightRun { from, to: i, matched: on })
+            from = i
+            on = hit
+        }
+    }
+    out.push(HighlightRun { from, to: title.len(), matched: on })
+    out
+}
+
+priv fn hit_look(kind: bloodyteams.search.EntityKind) -> (Icon, str) {
+    match kind {
+        .Team => (.Team, "Team")
+        .Channel => (.Channel, "Channel")
+        .Post => (.Comment, "Post")
+        .Reply => (.Reply, "Reply")
+        .User => (.Person, "Person")
+        .File => (.Document, "File")
+        .Chat => (.Chat, "Chat")
+    }
+}
+
+priv fn draw_search(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
+    v.col("search-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st.scrim_top }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("search-panel", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, style: st.panel }) { mut v =>
+            v.describe_dialog()
+            v.row("search-head", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                draw_icon(s, mut v, "icon", .Search, .Muted)
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: st.search_field }
+                v.field("search-input", "Search teams, channels, messages, people and files", s.search_query, spec) { move txt =>
+                    Msg.SearchQueryChanged { text: move txt }
+                }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SelectSearchHit { idx: s.search_selected })
+                v.on_key(ui.KeyIn.Down, ui.Mods {}, .MoveSearchSelection { delta: 1i64 })
+                v.on_key(ui.KeyIn.Up, ui.Mods {}, .MoveSearchSelection { delta: -1i64 })
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+                icon_button(s, mut v, "btn-close-search", "Close", .Close, .Bright, 36.0, st.btn_icon, .CloseModal)
+            }
+            v.rect("search-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+
+            v.row("search-filters", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 8.0 } }) { mut v =>
+                choice_button(st, mut v, "filter-all", "All", s.search_filter == .All, .SetSearchFilter { filter: .All })
+                choice_button(st, mut v, "filter-teams", "Teams", s.search_filter == .Teams, .SetSearchFilter { filter: .Teams })
+                choice_button(st, mut v, "filter-channels", "Channels", s.search_filter == .Channels, .SetSearchFilter { filter: .Channels })
+                choice_button(st, mut v, "filter-posts", "Messages", s.search_filter == .Posts, .SetSearchFilter { filter: .Posts })
+                choice_button(st, mut v, "filter-users", "People", s.search_filter == .Users, .SetSearchFilter { filter: .Users })
+                choice_button(st, mut v, "filter-files", "Files", s.search_filter == .Files, .SetSearchFilter { filter: .Files })
+            }
+
+            v.scroll("search-results", ui.Box { w: .Fill, h: .Fixed { pt: 400.0 }, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                if s.search_hits.is_empty() {
+                    v.col("search-empty", ui.Box { w: .Fill, h: .Fill, min_h: 240.0, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text("none", "No results for “${s.search_query}”", st.strong)
+                        v.text("none-hint", "Check the spelling, or search all types.", st.muted)
                     }
                 }
+                // Start the list low enough that the selected row is always on screen
+                let first = if s.search_selected >= VISIBLE_HITS { s.search_selected - VISIBLE_HITS + 1 } else { 0u64 }
+                for hi in first..s.search_hits.len() {
+                    let hit = s.search_hits[hi]
+                    let on = hi == s.search_selected
+                    let (icon, kind) = hit_look(hit.kind)
+                    v.row("search-hit-$hi", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, gap: 14.0, align: .Center, style: if on { st.list_row_active } else { st.list_row } }) { mut v =>
+                        v.on_click(.SelectSearchHit { idx: hi })
+                        v.describe_label("${hit.title}, $kind")
+                        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+                        draw_icon(s, mut v, "icon", icon, .Muted)
+                        v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            draw_hit_title(c, st, hit.title, hit.title_positions, mut v)
+                            if !hit.subtitle.is_empty() { v.text("subtitle", hit.subtitle, st.small) }
+                        }
+                        v.text("kind", kind, st.small)
+                    }
+                }
+            }
+            v.rect("search-foot-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
+            v.row("search-foot", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, gap: 16.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                draw_key_hint(st, mut v, "hint-move", "Up Down", "Move")
+                draw_key_hint(st, mut v, "hint-open", "Enter", "Open")
+                draw_key_hint(st, mut v, "hint-close", "Esc", "Close")
             }
         }
     }
 }
 
-/// Modal overlay displaying the Vim motions & desktop shortcuts cheat sheet.
-priv fn draw_help_modal(st: UiStyles, mut v: ui.View<Msg>) {
-    let catalog = bloodyteams.vim.shortcut_catalog()
-    v.col("help-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.modal_backdrop }) { mut v =>
-        v.col("help-panel", ui.Box { w: .Fixed { pt: 620.0 }, h: .Fixed { pt: 460.0 }, gap: 10.0, style: st.modal_panel }) { mut v =>
-            v.row("help-head", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.text("help-title", "Vim Motions & Shortcuts (Preview)", st.text_title)
-                v.spacer("hp-sp", .Fill, .Fixed { pt: 1.0 })
-                v.button_box("btn-close-help", "Close (Esc)", .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .CloseModal)
+priv fn draw_settings(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    v.col("settings-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("settings-panel", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 12.0, style: st.panel, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.describe_dialog()
+            dialog_head(s, st, mut v, "settings-head", "Settings", "btn-close-settings")
+            v.row("vim-setting", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                v.col("vim-about", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("vim-title", "Vim motions", st.strong)
+                    v.text_box("vim-help", "Move around with j, k, h and l, and run commands with a colon. Off by default.", .Fill, .Hug, st.muted)
+                }
+                draw_switch(mut v, "vim-switch", "Vim motions", s.vim.enabled, .SetVimMotions { on: !s.vim.enabled })
             }
-            v.scroll("help-list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        }
+    }
+}
+
+/// On/off switch. The thumb position shows the state as well as the color.
+priv fn draw_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let c = crimson_colors()
+    let track = v.style(ui.Style {
+        bg: .Some(if on { c.crimson } else { c.raised_strong })
+        border_w: 1.0
+        border: .Some(if on { c.crimson } else { c.control_border })
+        radius: 13.0
+        pad: ui.Insets.all(4.0)
+    })
+    let thumb = v.style(ui.Style { bg: .Some(if on { c.on_crimson } else { c.text_secondary }), radius: 9.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb })
+    }
+}
+
+/// Shortcuts that work right now, given the Vim setting.
+priv fn draw_help(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    let catalog = bloodyteams.vim.active_shortcuts(s.vim.enabled)
+    v.col("help-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("help-panel", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, max_h: 620.0, gap: 8.0, style: st.panel, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.describe_dialog()
+            dialog_head(s, st, mut v, "help-head", "Keyboard shortcuts", "btn-close-help")
+            v.scroll("help-list", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min<f32>(catalog.len().to_f32() * 37.0, 500.0) } }) { mut v =>
                 for i in 0..catalog.len() {
-                    let item = catalog[i]
-                    v.row("shortcut-$i", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: st.reply_card }) { mut v =>
-                        v.text("sc-key-$i", item.keys, st.text_mono)
-                        v.text("sc-desc-$i", item.description, st.text_body)
+                    v.row("shortcut-$i", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 16.0, align: .Center }) { mut v =>
+                        v.text_box("what", catalog[i].description, .Fill, .Hug, st.body)
+                        draw_keys(st, mut v, "keys", catalog[i].keys)
                     }
+                    v.rect("shortcut-line-$i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.line })
                 }
+            }
+            if !s.vim.enabled { v.text("vim-hint", "Want j, k and other Vim motions? Turn them on in Settings.", st.small) }
+        }
+    }
+}
+
+priv fn draw_delete_dialog(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
+    let subject = for p in s.all_posts {
+        if p.id == s.delete_post_id { break p.subject.clone() }
+    } else { "" }
+    let what = if subject.is_empty() { "Your post and its replies" } else { "“$subject” and its replies" }
+    v.col("delete-modal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st.scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        v.col("delete-panel", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 10.0, style: st.panel, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.describe_dialog()
+            v.text("delete-title", "Delete this post?", st.dialog_title)
+            v.describe_heading()
+            v.text_box("delete-text", "$what will disappear for everyone in the channel.", .Fill, .Hug, st.body)
+            v.row("delete-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                text_button(s, mut v, "btn-keep-post", "Keep post", .None, st.btn_outline, st.strong, .CloseModal)
+                text_button(s, mut v, "btn-confirm-delete", "Delete post", .None, st.btn_primary, st.btn_primary_text, .ConfirmDeletePost)
             }
         }
     }
 }
 
-/// Top-level `draw` function rendering the entire BloodyTeams red-black Discord-style interface.
+/// Draws the whole window.
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
-    let colors = crimson_colors()
-    let st = intern_styles(mut v, colors)
-    register_vim_bindings(s, mut v)
+    let c = crimson_colors()
+    let st = intern_styles(mut v, c)
+    register_shortcuts(s, mut v)
 
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
         v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            draw_server_rail(s, st, mut v)
-            draw_channel_sidebar(s, colors, st, mut v)
-            draw_post_feed(s, colors, st, mut v)
-            draw_right_drawer(s, st, mut v)
+            draw_rail(s, c, st, mut v)
+            draw_sidebar(s, c, st, mut v)
+            if s.view == .Chats { draw_chat(s, c, st, mut v) } else { draw_feed(s, c, st, mut v) }
+            draw_drawer(s, st, mut v)
         }
+        draw_team_tip(s, st, mut v)
+        if s.popup == .StatusMenu && s.modal == .None { draw_status_menu(s, c, st, mut v) }
         match s.modal {
-            .Search => draw_search_modal(s, st, mut v)
-            .Help => draw_help_modal(st, mut v)
+            .Search => draw_search(s, c, st, mut v)
+            .Help => draw_help(s, st, mut v)
+            .Settings => draw_settings(s, st, mut v)
+            .ConfirmDelete => draw_delete_dialog(s, st, mut v)
             .None => ()
         }
     }

@@ -1,0 +1,48 @@
+/// Unit tests for persisted user settings (happy, sad, and bad paths).
+namespace bloodyteams.settings
+
+test "happy: Vim motions are off by default and settings round-trip through a real file" {
+    assert !Settings {}.vim_motions
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bt-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // The parent directory does not exist yet, as on first launch
+        let path = dir.join("bloodyteams/settings.json")?
+
+        save_settings(path, Settings { vim_motions: true })?
+        assert load_settings(path) == LoadedSettings { settings: Settings { vim_motions: true } }
+        save_settings(path, Settings { vim_motions: false })?
+        assert load_settings(path) == LoadedSettings { settings: Settings { vim_motions: false } }
+    }
+}
+
+test "sad: missing file or missing field falls back to defaults without a warning" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bt-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let missing = load_settings(dir.join("nope.json")?)
+        assert missing.settings == Settings {} && missing.warning.is_none()
+    }
+    assert decode_settings("{}") == .Some(Settings {})
+}
+
+test "bad: corrupt JSON, wrong types, and unwritable paths degrade safely" {
+    assert decode_settings("").is_none()
+    assert decode_settings("{\"vim_motions\":").is_none()
+    assert decode_settings("{\"vim_motions\":\"yes\"}").is_none()
+
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bt-settings")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("settings.json")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("not json").view_of())?
+
+        let got = load_settings(path)
+        assert got.settings == Settings {}
+        assert got.warning is .Some(w) && w.contains("damaged")
+
+        // A regular file sits where the parent directory should be
+        let blocked = "$path/settings.json"
+        assert (try save_settings(blocked, Settings { vim_motions: true })).is_err()
+    }
+}

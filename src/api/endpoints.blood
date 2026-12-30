@@ -200,6 +200,26 @@ pub fn ServiceEndpoints.chatsvc_emotions_url(ep: ServiceEndpoints, conv_id: str,
     "${ep.chatsvc_base}/users/ME/conversations/$c/messages/$m/properties?name=emotions"
 }
 
+/// `GET /v1.0/me/chats?$top=50&$expand=members,lastMessagePreview`
+pub fn ServiceEndpoints.my_chats_url(ep: ServiceEndpoints) -> str {
+    "${ep.graph_base}/v1.0/me/chats?$$top=50&$$expand=members,lastMessagePreview"
+}
+
+/// `POST /v1.0/chats`
+pub fn ServiceEndpoints.chats_url(ep: ServiceEndpoints) -> str {
+    "${ep.graph_base}/v1.0/chats"
+}
+
+/// `POST /v1.0/chats/{chatId}/messages`
+pub fn ServiceEndpoints.chat_messages_url(ep: ServiceEndpoints, chat_id: str) -> str {
+    "${ep.graph_base}/v1.0/chats/${encode_path_segment(chat_id)}/messages"
+}
+
+/// `GET /v1.0/chats/{chatId}/messages?$top={top}` (newest first)
+pub fn ServiceEndpoints.chat_history_url(ep: ServiceEndpoints, chat_id: str, top: u64) -> str {
+    "${ep.chat_messages_url(chat_id)}?$$top=${std.num.clamp<u64>(top, 1u64, 50u64)}"
+}
+
 /// `GET /api/csa/{region}/api/v1/teams/users/me?isPrefetch=false&enableMembershipSummary=true`
 pub fn ServiceEndpoints.csa_teams_me_url(ep: ServiceEndpoints) -> str {
     "${ep.csa_base}/teams/users/me?isPrefetch=false&enableMembershipSummary=true"

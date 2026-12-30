@@ -1,0 +1,228 @@
+/// Tests for emotes, message layout, links, colours, direct messages and the post feed.
+namespace bloodyteams.ui
+
+priv fn sample() -> AppState {
+    let db = bloodyteams.mock.MockTeamsDb.seeded()
+    let s = AppState.new(bloodyteams.api.TeamsClient.for_mock("http://127.0.0.1:1", "t"))
+    s.me = db.me
+    s.teams = db.teams
+    s.all_channels = db.channels
+    s.all_posts = db.posts
+    s.users = db.users
+    s.chats = db.chats
+    s.rebuild_search_index()
+    s
+}
+
+priv fn send(mut s: AppState, move msg: Msg) { let _ = update_state(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+/// WCAG relative luminance.
+priv fn luminance(c: ui.Color) -> f64 {
+    // `ui.Color` already holds linear light
+    0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64()
+}
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f64 {
+    let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+// --- Happy paths ---
+
+test "happy: text and avatar colours keep WCAG AA contrast on their backgrounds" {
+    let c = crimson_colors()
+    for bg in [c.rail, c.sidebar, c.feed, c.raised, c.raised_strong] {
+        assert contrast(c.text, bg) >= 4.5
+        assert contrast(c.text_secondary, bg) >= 4.5
+        assert contrast(c.text_muted, bg) >= 4.5
+    }
+    for id in ["u-alex", "u-maya", "u-devon", "u-sora", "u-liam", "u-staff-3", ""] {
+        let (bg, fg) = avatar_colors(id)
+        assert contrast(fg, bg) >= 4.5
+    }
+}
+
+test "happy: every icon and emote has artwork that draws" {
+    assert bloodyteams.model.emotes().len() == EMOTE_SVG_COUNT
+    for i in 0..ICON_SVG_COUNT { assert rasterize(icon_svg(i), 32u64).is_some() }
+    for i in 0..EMOTE_SVG_COUNT { assert rasterize(emote_svg(i), 32u64).is_some() }
+}
+
+test "happy: emotes are found by name, alias and emoji, and shortcodes expand" {
+    let list = bloodyteams.model.emotes()
+    assert bloodyteams.model.emote_index(list, "like") == .Some(0u64)
+    assert bloodyteams.model.emote_index(list, "yes") == .Some(0u64)
+    assert bloodyteams.model.emote_index(list, "👍") == .Some(0u64)
+    assert bloodyteams.model.emote_index(list, "❤") == .Some(1u64)
+    assert bloodyteams.model.expand_shortcodes("ok :like: :nope:") == "ok 👍 :nope:"
+    let pieces = bloodyteams.model.split_emotes(list, "hi 👍!")
+    assert pieces.len() == 3u64 && pieces[1] == .Emote { idx: 0u64 }
+}
+
+test "happy: last_reply is the newest one that isn't deleted" {
+    let s = sample()
+    let p = s.all_posts[0].clone()
+    let n = p.replies.len()
+    assert p.last_reply() == .Some(p.replies[n - 1].clone())
+    p.replies[n - 1].deleted = true
+    assert p.last_reply() == .Some(p.replies[n - 2].clone())
+    p.replies.clear()
+    assert p.last_reply() is .None
+}
+
+test "happy: chats show who they're with, what's unread, and who can receive files" {
+    let s = sample()
+    let c = s.chats[0].clone()
+    let last = c.messages[2].clone()
+    c.last_at = last.created_at.clone()
+    c.last_sender_id = last.sender_id.clone()
+    assert c.title("u-alex") == "Maya Lin" && c.is_unread("u-alex")
+    assert s.chat_peer(c) is .Some(peer) && peer.peer_id == "u-maya"
+    // A group has no single person to send to, and Liam isn't nearby
+    assert s.chats[1].title("u-alex") == "Release crew" && s.chat_peer(s.chats[1]) is .None
+    assert s.chat_peer(s.chats[2]) is .None
+    c.last_sender_id = "u-alex"
+    assert !c.is_unread("u-alex")
+}
+
+test "happy: sending a chat message expands shortcodes and queues exactly one request" {
+    let s = sample()
+    send(mut s, .ShowChats)
+    s.pending_effects.clear()
+    send(mut s, .ChatDraftChanged { text: "Done :like:" })
+    send(mut s, .SendChat)
+    assert s.pending_effects.len() == 1u64
+    assert s.pending_effects[0] == .SendChatMessage { chat_id: s.chats[0].id.clone(), body: "Done 👍" }
+}
+
+test "happy: finding a person opens their chat, or starts one" {
+    let s = sample()
+    send(mut s, .NewChat)
+    assert s.modal == .Search && s.search_filter == .Users
+    send(mut s, .SearchQueryChanged { text: "liam" })
+    send(mut s, .SelectSearchHit { idx: 0u64 })
+    assert s.view == .Chats && s.selected_chat == 2u64
+    send(mut s, .NewChat)
+    send(mut s, .SearchQueryChanged { text: "devon" })
+    s.pending_effects.clear()
+    send(mut s, .SelectSearchHit { idx: 0u64 })
+    assert s.pending_effects[0] == .StartChat { user_id: "u-devon" }
+}
+
+test "happy: the enterprise workspace is large, consistent, and the same every time" {
+    let a = bloodyteams.mock.MockTeamsDb.enterprise()
+    let b = bloodyteams.mock.MockTeamsDb.enterprise()
+    assert a.teams == b.teams && a.channels == b.channels && a.posts == b.posts && a.chats == b.chats
+    assert a.teams.len() == 45u64 && a.channels.len() > 300u64 && a.posts.len() > 1000u64
+    let names: Set<str> = Set.new<str>()
+    for u in a.users { assert names.insert(u.display_name.clone()) }
+    let ids: Set<str> = Set.new<str>()
+    for t in a.teams { assert ids.insert(t.id.clone()) }
+    for ch in a.channels { assert ids.insert(ch.id.clone()) && ids.contains(ch.team_id) }
+    for p in a.posts {
+        assert ids.insert(p.id.clone()) && ids.contains(p.channel_id)
+        // Every placeholder was filled in
+        assert !p.body_text.contains("{") && !p.subject.contains("{")
+        for r in p.replies { assert ids.insert(r.id.clone()) && !r.body_text.is_empty() }
+    }
+    for c in a.chats { assert ids.insert(c.id.clone()) && c.messages.len() > 0u64 }
+}
+
+test "happy: a refreshed chat list puts the newest first and keeps the open chat, draft and messages" {
+    let s = sample()
+    send(mut s, .ShowChats)
+    send(mut s, .ChatDraftChanged { text: "half written" })
+    s.chats[0].loaded = true
+    let open_id = s.chats[0].id.clone()
+    let fresh = bloodyteams.mock.MockTeamsDb.seeded().chats
+    for i in 0..fresh.len() { fresh[i].messages.clear() }
+    fresh[0].last_at = "2026-12-30T12:58:00Z"
+    fresh[2].last_at = "2026-12-30T14:00:00Z"
+    s.merge_chats(move fresh)
+    assert s.chats[0].id == "19:u-alex_u-liam@unq.gbl.spaces"
+    assert s.current_chat() is .Some(c) && c.id == open_id && c.messages.len() == 3u64 && c.loaded
+    assert s.chat_draft == "half written"
+    // The open chat was removed elsewhere
+    s.merge_chats([])
+    assert s.chats.is_empty() && s.chat_draft.is_empty() && s.current_chat() is .None
+}
+
+test "happy: simulated colleagues answer in kind" {
+    assert bloodyteams.mock.colleague_answer("Thanks!", 0u64) == "Any time! 🙌"
+    assert bloodyteams.mock.colleague_answer("Is it broken?", 1u64) == "Yes, I think so 👍"
+    for turn in 0..9u64 { assert !bloodyteams.mock.colleague_answer("", turn).is_empty() }
+}
+
+// --- Sad paths ---
+
+test "sad: an empty message, a group, and someone who isn't nearby are all refused" {
+    let s = sample()
+    send(mut s, .ShowChats)
+    s.pending_effects.clear()
+    send(mut s, .ChatDraftChanged { text: "   " })
+    send(mut s, .SendChat)
+    assert s.pending_effects.is_empty()
+    for idx in [1u64, 2u64] {
+        send(mut s, .SelectChat { idx })
+        s.pending_effects.clear()
+        send(mut s, .SendFileInChat)
+        assert s.pending_effects.is_empty() && s.error_banner.contains("on your network")
+    }
+}
+
+test "sad: a draft isn't carried over to a different person" {
+    let s = sample()
+    send(mut s, .ShowChats)
+    send(mut s, .ChatDraftChanged { text: "just for Maya" })
+    send(mut s, .SelectChat { idx: 0u64 })
+    assert s.chat_draft == "just for Maya"
+    send(mut s, .SelectChat { idx: 1u64 })
+    assert s.chat_draft.is_empty()
+}
+
+test "sad: deleting a post asks first, and a deleted message can't be reacted to" {
+    let s = sample()
+    send(mut s, .AskDeletePost { post_idx: 1u64 })
+    assert s.modal == .ConfirmDelete && s.pending_effects.is_empty()
+    send(mut s, .CloseModal)
+    assert s.pending_effects.is_empty()
+    send(mut s, .ShowChats)
+    s.chats[0].messages[1].deleted = true
+    s.pending_effects.clear()
+    send(mut s, .PickMessageReaction { msg_idx: 1u64, key: "like" })
+    assert s.pending_effects.is_empty()
+}
+
+// --- Bad paths ---
+
+test "bad: out-of-range chats and messages are ignored, and an empty chat list still draws" {
+    let s = sample()
+    send(mut s, .SelectChat { idx: 99u64 })
+    assert s.view == .Teams
+    s.chats.clear()
+    send(mut s, .ShowChats)
+    send(mut s, .SendChat)
+    send(mut s, .SendFileInChat)
+    send(mut s, .OpenMessageReactions { msg_idx: 5u64 })
+    assert s.view == .Chats && s.pending_effects.is_empty()
+    let scene = ui.Scene.open<Msg>(1024u64, 1280.0, 820.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    assert scene.rect_of(ui.key("root").child("workspace").child("chat-col").child("no-chat")).is_some()
+}
+
+test "bad: one_line never splits a character, and is_later copes with malformed times" {
+    assert bloodyteams.model.one_line("👍👍👍", 2u64) == "👍👍…"
+    assert bloodyteams.model.one_line("a\nb", 9u64) == "a b"
+    assert bloodyteams.model.one_line("", 5u64) == ""
+    assert !bloodyteams.model.is_later("", "") && !bloodyteams.model.is_later("bad", "2026-12-30T09:00:00Z")
+    assert bloodyteams.model.is_later("2026-12-30T09:00:01Z", "2026-12-30T09:00:00.123Z")
+    assert bloodyteams.model.is_later("2026-12-30T09:00:00Z", "")
+}
+
+test "bad: only plain https links can be opened" {
+    assert is_openable_url("https://example.com/a?b=c")
+    for u in ["http://example.com", "file:///etc/passwd", "javascript:alert(1)", "https://a b", "https://x\"&calc", "--help", ""] {
+        assert !is_openable_url(u)
+    }
+}

@@ -1,0 +1,165 @@
+/// Fluent icons and emotes, rasterized once from SVG and uploaded as window images.
+namespace bloodyteams.ui
+
+/// UI icons. The order matches `icon_svg` in `art_data.blood`.
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Channel
+    SharedChannel
+    Lock
+    Search
+    Compose
+    Chat
+    Keyboard
+    Settings
+    Close
+    Document
+    Open
+    EmojiAdd
+    Emoji
+    Reply
+    Delete
+    ArrowUp
+    ArrowDown
+    Warning
+    Offline
+    Check
+    Chevron
+    Send
+    Shield
+    Failed
+    Person
+    Team
+    Empty
+    Comment
+    Attach
+    NewChat
+}
+
+priv fn icon_index(i: Icon) -> u64 {
+    match i {
+        .Channel => 0u64
+        .SharedChannel => 1u64
+        .Lock => 2u64
+        .Search => 3u64
+        .Compose => 4u64
+        .Chat => 5u64
+        .Keyboard => 6u64
+        .Settings => 7u64
+        .Close => 8u64
+        .Document => 9u64
+        .Open => 10u64
+        .EmojiAdd => 11u64
+        .Emoji => 12u64
+        .Reply => 13u64
+        .Delete => 14u64
+        .ArrowUp => 15u64
+        .ArrowDown => 16u64
+        .Warning => 17u64
+        .Offline => 18u64
+        .Check => 19u64
+        .Chevron => 20u64
+        .Send => 21u64
+        .Shield => 22u64
+        .Failed => 23u64
+        .Person => 24u64
+        .Team => 25u64
+        .Empty => 26u64
+        .Comment => 27u64
+        .Attach => 28u64
+        .NewChat => 29u64
+    }
+}
+
+/// Icon colors that have been rasterized.
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    Bright
+    Muted
+    Red
+    Amber
+    Green
+}
+
+priv const TINT_COUNT: u64 = 5u64
+/// Pixels per side: 20 pt icons and 24 pt emotes at 2x.
+priv const ICON_PX: u64 = 40u64
+priv const EMOTE_PX: u64 = 48u64
+
+priv fn tint_index(t: Tint) -> u64 {
+    match t {
+        .Bright => 0u64
+        .Muted => 1u64
+        .Red => 2u64
+        .Amber => 3u64
+        .Green => 4u64
+    }
+}
+
+priv fn tint_rgb(t: u64) -> (u8, u8, u8) {
+    match t {
+        0u64 => (0xf3u8, 0xf1u8, 0xf4u8)
+        1u64 => (0x9au8, 0x95u8, 0xa1u8)
+        2u64 => (0xfbu8, 0x8au8, 0x8au8)
+        3u64 => (0xfbu8, 0xbfu8, 0x24u8)
+        _ => (0x4au8, 0xdeu8, 0x80u8)
+    }
+}
+
+/// Uploaded artwork. Empty (all lookups `none`) until `upload_art` runs, as in headless tests.
+pub struct Art {
+    priv icons: Vec<ui.ImageId> = []
+    priv emotes: Vec<ui.ImageId> = []
+}
+
+pub fn Art.icon(a: Art, icon: Icon, tint: Tint) -> ui.ImageId {
+    let at = icon_index(icon) * TINT_COUNT + tint_index(tint)
+    if at < a.icons.len() { a.icons[at] } else { ui.ImageId.none() }
+}
+
+pub fn Art.emote(a: Art, idx: u64) -> ui.ImageId {
+    if idx < a.emotes.len() { a.emotes[idx] } else { ui.ImageId.none() }
+}
+
+/// Rasterizes one SVG to `px` x `px` straight-alpha RGBA, or `.None` if it can't be drawn.
+pub fn rasterize(source: str, px: u64) -> Option<Vec<u8>> {
+    if source.is_empty() { return .None }
+    let bytes = std.bytes.of_str(source)
+    let drawn: Option<svg.Surface> = try svg.render(bytes.view_of(), px, px)
+    match move drawn {
+        .Some(s) => .Some(s.pixels)
+        .None => .None
+    }
+}
+
+/// Uploads all artwork to `sh`. An emote that fails is drawn as its name instead.
+pub fn upload_art(mut sh: ui.Window) -> Art needs { ui.WindowHost } {
+    let icons: Vec<ui.ImageId> = []
+    for i in 0..ICON_SVG_COUNT {
+        let mask = rasterize(icon_svg(i), ICON_PX)
+        for t in 0..TINT_COUNT {
+            let .Some(px) = mask else {
+                icons.push(ui.ImageId.none())
+                continue
+            }
+            let (r, g, b) = tint_rgb(t)
+            let tinted = px.clone()
+            let at: u64 = 0
+            while at + 3u64 < tinted.len() {
+                tinted[at] = r
+                tinted[at + 1u64] = g
+                tinted[at + 2u64] = b
+                at += 4u64
+            }
+            icons.push(sh.upload_image(tinted.view_of(), ICON_PX, ICON_PX))
+        }
+    }
+    let emotes: Vec<ui.ImageId> = []
+    for i in 0..EMOTE_SVG_COUNT {
+        emotes.push(match rasterize(emote_svg(i), EMOTE_PX) {
+            .Some(px) => sh.upload_image(px.view_of(), EMOTE_PX, EMOTE_PX)
+            .None => ui.ImageId.none()
+        })
+    }
+    Art { icons: move icons, emotes: move emotes }
+}

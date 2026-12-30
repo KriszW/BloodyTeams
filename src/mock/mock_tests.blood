@@ -43,7 +43,7 @@ test "happy: live Mock Teams HTTP server serves teams, channels, posts, replies,
                     assert chans.len() == 3 && chans[0].id == "19:core-general@thread.tacv2"
 
                     let posts = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
-                    assert posts.len() == 2 && posts[0].replies.len() == 2
+                    assert posts.len() == 2 && posts[1].replies.len() == 2
 
                     // Create a new post over real HTTP POST
                     let created = client.create_post(
@@ -81,11 +81,11 @@ test "happy: live Mock Teams HTTP server serves teams, channels, posts, replies,
                     // Add and remove reaction
                     client.set_reaction("19:core-general@thread.tacv2", created.id, "rocket", true, 1700000000000u64)?
                     let after_react = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
-                    assert after_react[2].reactions.len() == 1 && after_react[2].reactions[0].key == "rocket"
+                    assert after_react[0].reactions.len() == 1 && after_react[0].reactions[0].key == "rocket"
 
                     client.set_reaction("19:core-general@thread.tacv2", created.id, "rocket", false, 1700000000001u64)?
                     let after_unreact = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
-                    assert after_unreact[2].reactions.is_empty()
+                    assert after_unreact[0].reactions.is_empty()
 
                     // Update & read presence
                     client.set_my_presence(.DoNotDisturb)?
@@ -95,7 +95,7 @@ test "happy: live Mock Teams HTTP server serves teams, channels, posts, replies,
                     // Soft delete
                     client.delete_post("team-core", "19:core-general@thread.tacv2", created.id)?
                     let after_del = client.fetch_posts("team-core", "19:core-general@thread.tacv2", 25u64)?
-                    assert after_del[2].deleted
+                    assert after_del[0].deleted
                 }
             }
         }

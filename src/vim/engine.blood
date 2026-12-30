@@ -77,7 +77,7 @@ pub enum VimCommand {
     NewPost { subject: str }
     Search { query: str }
     SetStatus { status: bloodyteams.model.PresenceStatus }
-    OpenP2p
+    OpenChat { query: str }
     ToggleHelp
     Refresh
     Quit
@@ -113,7 +113,6 @@ pub enum VimAction {
     OpenSearch
     OpenCommandBar
     ToggleHelp
-    ToggleP2pDrawer
     CloseOverlay
     ExecuteCommand { cmd: VimCommand }
     InvalidChord { seq: str }
@@ -228,7 +227,7 @@ pub fn parse_command(raw: str) -> VimCommand {
                 .SetStatus { status: st }
             }
         }
-        "p2p" | "share" | "files" => .OpenP2p
+        "dm" | "chat" | "msg" => .OpenChat { query: move arg }
         "help" | "h" | "?" => .ToggleHelp
         "sync" | "refresh" | "r" => .Refresh
         "q" | "quit" | "exit" => .Quit
@@ -249,16 +248,12 @@ pub fn VimEngine.handle_char(mut e: VimEngine, ch: u32, ctrl: bool, cmd: bool) -
         return .CloseOverlay
     }
 
-    // Global desktop shortcuts (Ctrl/Cmd+K -> Fuzzy Search, Ctrl/Cmd+P -> P2P Drawer)
+    // Global desktop shortcuts (Ctrl/Cmd+K -> Fuzzy Search)
     if (ctrl || cmd) && (ch == 107u32 || ch == 75u32) {
         e.mode = .Search
         e.clear_pending()
         e.last_status = "-- SEARCH --"
         return .OpenSearch
-    }
-    if (ctrl || cmd) && (ch == 112u32 || ch == 80u32) {
-        e.clear_pending()
-        return .ToggleP2pDrawer
     }
 
     if !e.enabled { return .Noop }
@@ -448,22 +443,42 @@ pub fn VimEngine.handle_char(mut e: VimEngine, ch: u32, ctrl: bool, cmd: bool) -
     }
 }
 
+/// Shortcuts that work whether or not Vim motions are enabled.
+pub fn desktop_shortcuts() -> Vec<ShortcutDoc> {
+    [
+        ShortcutDoc { keys: "Ctrl+K", category: "Search", description: "Search everything" },
+        ShortcutDoc { keys: "Ctrl+,", category: "General", description: "Open or close Settings" },
+        ShortcutDoc { keys: "Ctrl+Enter", category: "Posts", description: "Publish post, from the message box" },
+        ShortcutDoc { keys: "Enter", category: "Posts", description: "Send a reply or direct message" },
+        ShortcutDoc { keys: "Esc", category: "General", description: "Close the open dialog, composer, or drawer" },
+    ]
+}
+
+/// Shortcuts to list in the help overlay for the current Vim setting.
+pub fn active_shortcuts(vim_enabled: bool) -> Vec<ShortcutDoc> {
+    let out = desktop_shortcuts()
+    if vim_enabled {
+        for d in shortcut_catalog() { out.push(d.clone()) }
+    }
+    out
+}
+
 /// Complete catalog of Vim motions and desktop shortcuts displayed in the `?` overlay.
 pub fn shortcut_catalog() -> Vec<ShortcutDoc> {
     [
-        ShortcutDoc { keys: "j / k / [N]j", category: "Navigation", description: "Move selection down / up (with optional count)" },
-        ShortcutDoc { keys: "h / l", category: "Navigation", description: "Switch focus pane (Servers <-> Channels <-> Feed <-> Thread)" },
-        ShortcutDoc { keys: "gg / G / [N]G", category: "Navigation", description: "Jump to top, bottom, or Nth item" },
-        ShortcutDoc { keys: "[c / ]c", category: "Navigation", description: "Previous / next channel in current Team" },
-        ShortcutDoc { keys: "[t / ]t", category: "Navigation", description: "Previous / next Team (Server)" },
-        ShortcutDoc { keys: "[u / ]u", category: "Navigation", description: "Jump to previous / next unread channel" },
-        ShortcutDoc { keys: "Enter / o", category: "Posts", description: "Open selected Post in Thread Drawer" },
-        ShortcutDoc { keys: "n / r / i", category: "Posts", description: "New Post / Reply to Post / Focus Composer (Insert mode)" },
-        ShortcutDoc { keys: "+ / L", category: "Posts", description: "Toggle Like reaction on selected Post" },
-        ShortcutDoc { keys: "yy / v", category: "Posts", description: "Yank Post text to register / Visual select mode" },
-        ShortcutDoc { keys: "/ or Ctrl+K", category: "Search", description: "Open Universal Fuzzy Search everywhere" },
-        ShortcutDoc { keys: "Ctrl+P or :p2p", category: "P2P", description: "Open P2P File Sharing Drawer" },
-        ShortcutDoc { keys: ":team / :ch / :status", category: "Command", description: "Execute Vim command-line jump or status update" },
-        ShortcutDoc { keys: "Esc / ?", category: "General", description: "Return to Normal mode & close overlay / Toggle Help" },
+        ShortcutDoc { keys: "j / k / [N]j", category: "Navigation", description: "Move down or up, N times with a count" },
+        ShortcutDoc { keys: "h / l", category: "Navigation", description: "Move focus between teams, channels, posts and thread" },
+        ShortcutDoc { keys: "gg / G / [N]G", category: "Navigation", description: "Jump to the top, bottom or Nth post" },
+        ShortcutDoc { keys: "[c / ]c", category: "Navigation", description: "Previous or next channel" },
+        ShortcutDoc { keys: "[t / ]t", category: "Navigation", description: "Previous or next team" },
+        ShortcutDoc { keys: "[u / ]u", category: "Navigation", description: "Previous or next unread channel" },
+        ShortcutDoc { keys: "Enter / o", category: "Posts", description: "Open the selected post's thread" },
+        ShortcutDoc { keys: "n / r / i", category: "Posts", description: "New post, reply, or write" },
+        ShortcutDoc { keys: "+ / L", category: "Posts", description: "Like the selected post" },
+        ShortcutDoc { keys: "yy / v", category: "Posts", description: "Copy the post's text, or select" },
+        ShortcutDoc { keys: "/ or Ctrl+K", category: "Search", description: "Search everything" },
+        ShortcutDoc { keys: ":dm name", category: "Command", description: "Open your direct messages with someone" },
+        ShortcutDoc { keys: ":team / :ch / :status", category: "Command", description: "Go to a team or channel, or set your status" },
+        ShortcutDoc { keys: "Esc / ?", category: "General", description: "Back to Normal mode, or show this list" },
     ]
 }

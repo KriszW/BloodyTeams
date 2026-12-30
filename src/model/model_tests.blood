@@ -26,7 +26,6 @@ test "ChannelKind and PostImportance parse canonical strings" {
     assert ChannelKind.parse("standard") == .Standard
     assert ChannelKind.parse("private") == .Private
     assert ChannelKind.parse("shared") == .Shared
-    assert ChannelKind.Private.prefix() == "🔒"
     assert PostImportance.parse("high") == .High
     assert PostImportance.parse("urgent") == .Urgent
     assert PostImportance.Urgent.as_api_str() == "urgent"

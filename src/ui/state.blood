@@ -6,7 +6,28 @@ namespace bloodyteams.ui
 pub enum RightDrawer {
     Closed
     Thread
-    P2p
+}
+
+/// Positions of the selected team, channel and post.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub team: u64 = 0u64
+    pub channel: u64 = 0u64
+    pub post: u64 = 0u64
+}
+
+/// One request of the workspace load.
+@derive(Eq, Show)
+pub enum SyncStep {
+    Channels { team_id: str }
+    Posts { team_id: str, channel_id: str }
+}
+
+/// What the sidebar and main column show.
+@derive(Copy, Eq, Show)
+pub enum MainView {
+    Teams
+    Chats
 }
 
 /// Which modal overlay is currently open above the main workspace.
@@ -15,7 +36,34 @@ pub enum ActiveModal {
     None
     Search
     Help
+    Settings
+    ConfirmDelete
 }
+
+/// Which small popup is open. At most one at a time.
+@derive(Eq, Show)
+pub enum Popup {
+    None
+    StatusMenu
+    Reactions { post_id: str }
+    PostEmotes
+    ReplyEmotes
+    ChatEmotes
+}
+
+// Paths of widgets that receive focus from code. Must match the layout in `components.blood`.
+pub fn post_subject_id() -> ui.Id { composer_id().child("post-subject-field") }
+pub fn post_body_id() -> ui.Id { composer_id().child("post-body-field") }
+pub fn reply_body_id() -> ui.Id { ui.key("root").child("workspace").child("right-drawer").child("reply-composer").child("reply-body-field") }
+pub fn chat_field_id() -> ui.Id { ui.key("root").child("workspace").child("chat-col").child("chat-composer").child("chat-field") }
+pub fn rail_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("rail").child("teams-scroll") }
+pub fn channel_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("sidebar").child("channels").child("chan-scroll") }
+pub fn post_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("feed-col").child("post-scroll") }
+pub fn chat_scroll_id() -> ui.Id { ui.key("root").child("workspace").child("chat-col").child("msg-scroll") }
+pub fn search_input_id() -> ui.Id { ui.key("root").child("search-modal").child("search-panel").child("search-head").child("search-input") }
+pub fn vim_command_id(view: MainView) -> ui.Id { ui.key("root").child("workspace").child(if view == .Chats { "chat-col" } else { "feed-col" }).child("vim-bar").child("vim-cmd-field") }
+pub fn keep_post_id() -> ui.Id { ui.key("root").child("delete-modal").child("delete-panel").child("delete-actions").child("btn-keep-post") }
+priv fn composer_id() -> ui.Id { ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card") }
 
 /// Queued side effects produced by pure UI events (`on`) and flushed by `flush_api_effects`
 /// against a real `TeamsClient` (live Microsoft Teams or local Mock Teams HTTP server).
@@ -29,7 +77,14 @@ pub enum BackendEffect {
     ToggleReaction { channel_id: str, post_id: str, key: str, add: bool }
     SetPresence { status: bloodyteams.model.PresenceStatus }
     RefreshWorkspace
-    P2pSendDemo { peer_idx: u64 }
+    LoadChats
+    LoadChat { chat_id: str }
+    SendChatMessage { chat_id: str, body: str }
+    StartChat { user_id: str }
+    /// Sends the built-in test file to a nearby peer, straight over the network.
+    P2pSendDemo { peer_id: str }
+    SaveSettings
+    OpenLink { url: str }
 }
 
 /// All interactive UI events dispatched by clicks, keystrokes, fields, and Vim chords.
@@ -40,7 +95,18 @@ pub enum Msg {
     SelectPost { idx: u64 }
     OpenThread { idx: u64 }
     CloseDrawer
-    ToggleP2pDrawer
+
+    ShowChats
+    ReloadChats
+    SelectChat { idx: u64 }
+    ChatDraftChanged { text: str }
+    SendChat
+    ToggleChatEmotes
+    OpenMessageReactions { msg_idx: u64 }
+    PickMessageReaction { msg_idx: u64, key: str }
+    /// Sends a file directly to the other person in the open chat.
+    SendFileInChat
+    NewChat
 
     ToggleNewPostComposer
     CancelNewPostComposer
@@ -53,23 +119,35 @@ pub enum Msg {
     SubmitReply
 
     ToggleReaction { post_idx: u64, key: str }
-    DeletePost { post_idx: u64 }
+    OpenReactions { post_idx: u64 }
+    PickReaction { post_idx: u64, key: str }
+    TogglePostEmotes
+    ToggleReplyEmotes
+    InsertEmote { key: str }
+    ClosePopup
 
+    AskDeletePost { post_idx: u64 }
+    ConfirmDeletePost
+    OpenAttachment { url: str }
+
+    ToggleStatusMenu
     SetPresence { status: bloodyteams.model.PresenceStatus }
-    CyclePresence
 
     OpenSearch
     CloseModal
     SearchQueryChanged { text: str }
     SetSearchFilter { filter: bloodyteams.search.SearchFilter }
+    MoveSearchSelection { delta: i64 }
     SelectSearchHit { idx: u64 }
 
     ToggleHelp
+    ToggleSettings
+    SetVimMotions { on: bool }
     VimKey { ch: u32, ctrl: bool, cmd: bool }
     VimCommandChanged { text: str }
     SubmitVimCommand
 
-    P2pSendToPeer { peer_idx: u64 }
+    RetryFailed
     DismissError
     Refresh
     Quit
@@ -84,6 +162,27 @@ pub struct AppState {
     pub all_channels: Vec<bloodyteams.model.Channel>
     pub all_posts: Vec<bloodyteams.model.Post>
 
+    pub view: MainView = MainView.Teams
+    pub chats: Vec<bloodyteams.model.Chat> = []
+    pub selected_chat: u64 = 0u64
+    pub chat_draft: str = ""
+    /// Why the chat list couldn't be loaded, or empty.
+    pub chats_error: str = ""
+    /// Set when the open chat should jump to its newest message.
+    pub chat_to_end: bool = false
+    /// Set when a message arrived in the open chat, which follows it only if it's already at the end.
+    pub chat_arrived: bool = false
+    /// Top of the first team button on the rail, for placing the hovered team's name.
+    pub rail_top: f32 = 0.0
+
+    /// Parts of the workspace still to load, starting at `sync_next`.
+    pub sync_queue: Vec<SyncStep> = []
+    pub sync_next: u64 = 0u64
+    /// Set when something was loaded that search doesn't know about yet.
+    pub index_stale: bool = false
+    /// The team, channel and post last scrolled into view.
+    pub revealed: Selection = Selection {}
+
     pub selected_team: u64 = 0u64
     pub selected_channel: u64 = 0u64
     pub selected_post: u64 = 0u64
@@ -91,6 +190,13 @@ pub struct AppState {
 
     pub drawer: RightDrawer = RightDrawer.Closed
     pub modal: ActiveModal = ActiveModal.None
+    pub popup: Popup = Popup.None
+    /// Post awaiting confirmation in the delete dialog.
+    pub delete_post_id: str = ""
+
+    /// Emote list, kept here so drawing doesn't rebuild it, and its uploaded artwork.
+    pub emotes: Vec<bloodyteams.model.Emote> = bloodyteams.model.emotes()
+    pub art: Art = Art {}
 
     // New Post composer state (true post semantics: Subject + Body + Importance)
     pub composer_open: bool = false
@@ -118,6 +224,8 @@ pub struct AppState {
     // Error / Toast feedback & pending network effects
     pub error_banner: str = ""
     pub status_notice: str = "Connected"
+    /// The request behind `error_banner`, when trying it again makes sense.
+    pub failed_effect: Option<BackendEffect> = .None
     pub pending_effects: Vec<BackendEffect> = []
 }
 
@@ -135,21 +243,71 @@ pub fn AppState.new(move client: bloodyteams.api.TeamsClient) -> AppState {
         all_channels: []
         all_posts: []
         search_index: bloodyteams.search.SearchIndex.new()
-        vim: bloodyteams.vim.VimEngine.new()
+        vim: bloodyteams.vim.VimEngine { enabled: bloodyteams.settings.Settings {}.vim_motions }
         p2p_peers: bloodyteams.p2p.sample_lan_peers()
         p2p_transfers: [
             bloodyteams.p2p.TransferItem {
                 id: "xfer-seed-01"
                 filename: "release-notes-v0.1.tar.gz"
-                peer_name: "Maya Lin (LAN)"
+                peer_name: "Maya Lin"
                 size_bytes: 1_248_000u64
                 bytes_done: 1_248_000u64
                 sha256_short: "9f86d081884c"
                 incoming: true
                 status: .Verified
+                peer_id: "u-maya"
+                after_message_id: "1800000000201"
             }
         ]
     }
+}
+
+/// Current user preferences, as persisted to disk.
+pub fn AppState.settings(s: AppState) -> bloodyteams.settings.Settings {
+    bloodyteams.settings.Settings { vim_motions: s.vim.enabled }
+}
+
+/// Applies loaded preferences, surfacing any load warning.
+pub fn AppState.apply_settings(mut s: AppState, move loaded: bloodyteams.settings.LoadedSettings) {
+    s.vim.enabled = loaded.settings.vim_motions
+    s.vim.enter_normal()
+    if loaded.warning is .Some(w) { s.error_banner = w.clone() }
+}
+
+/// Clears the error banner and anything queued for its "Try again" button.
+priv fn clear_error(mut s: AppState) {
+    s.error_banner = ""
+    s.failed_effect = .None
+}
+
+/// Shows a problem that trying again can't fix.
+priv fn show_error(mut s: AppState, move text: str) {
+    s.error_banner = move text
+    s.failed_effect = .None
+}
+
+/// Index of `post_id` among the visible posts.
+priv fn active_post_index(s: AppState, post_id: str) -> Option<u64> {
+    let posts = s.active_posts()
+    for i in 0..posts.len() {
+        if posts[i].id == post_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn queue_reaction(mut s: AppState, post_idx: u64, key: str) {
+    let posts = s.active_posts()
+    if post_idx >= posts.len() || posts[post_idx].deleted { return }
+    let p = posts[post_idx]
+    let already = for r in p.reactions {
+        if r.key == key && r.reacted_by_me { break true }
+    } else { false }
+    s.pending_effects.push(.ToggleReaction {
+        channel_id: p.channel_id.clone()
+        post_id: p.id.clone()
+        key: key.clone()
+        add: !already
+    })
 }
 
 /// Returns the channels belonging to the currently selected Team.
@@ -189,18 +347,97 @@ pub fn AppState.open_thread_post(s: AppState) -> Option<bloodyteams.model.Post> 
     .None
 }
 
+/// Returns the open chat, if the chat view has one.
+pub fn AppState.current_chat(s: AppState) -> Option<bloodyteams.model.Chat> {
+    if s.selected_chat >= s.chats.len() { return .None }
+    .Some(s.chats[s.selected_chat].clone())
+}
+
+/// How many chats have messages the user hasn't read.
+pub fn AppState.unread_chats(s: AppState) -> u64 {
+    let n: u64 = 0
+    for c in s.chats {
+        if c.is_unread(s.me.id) { n += 1 }
+    }
+    n
+}
+
+/// The nearby computer of the other person in a one-on-one chat, if they're online.
+pub fn AppState.chat_peer(s: AppState, chat: bloodyteams.model.Chat) -> Option<bloodyteams.p2p.PeerEntry> {
+    let .Some(other) = chat.other_member(s.me.id) else { return .None }
+    for p in s.p2p_peers {
+        if p.peer_id == other.id && p.online { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Presence of a known user.
+pub fn AppState.presence_of(s: AppState, user_id: str) -> Option<bloodyteams.model.PresenceStatus> {
+    for u in s.users {
+        if u.id == user_id { return .Some(u.presence) }
+    }
+    .None
+}
+
+priv fn select_chat_idx(mut s: AppState, idx: u64) {
+    if idx >= s.chats.len() { return }
+    s.view = .Chats
+    s.popup = .None
+    s.drawer = .Closed
+    s.open_thread_post_id = ""
+    // A draft belongs to the person it was written to
+    if idx != s.selected_chat { s.chat_draft = "" }
+    s.selected_chat = idx
+    s.chat_to_end = true
+    s.pending_effects.push(.LoadChat { chat_id: s.chats[idx].id.clone() })
+}
+
+/// Opens the one-on-one chat with a user, starting it if there isn't one yet.
+priv fn open_chat_with(mut s: AppState, user_id: str) {
+    if user_id == s.me.id {
+        show_error(mut s, "That's you. Pick someone else to message.")
+        return
+    }
+    let me_id = s.me.id.clone()
+    let found = for i in 0..s.chats.len() {
+        if s.chats[i].other_member(me_id) is .Some(m) && m.id == user_id { break Option<u64>.Some(i) }
+    } else { Option<u64>.None }
+    match found {
+        .Some(i) => select_chat_idx(mut s, i)
+        .None => s.pending_effects.push(.StartChat { user_id: user_id.clone() })
+    }
+}
+
+priv fn queue_message_reaction(mut s: AppState, msg_idx: u64, key: str) {
+    let .Some(chat) = s.current_chat() else { return }
+    if msg_idx >= chat.messages.len() || chat.messages[msg_idx].deleted { return }
+    let m = chat.messages[msg_idx]
+    let already = for r in m.reactions {
+        if r.key == key && r.reacted_by_me { break true }
+    } else { false }
+    s.pending_effects.push(.ToggleReaction {
+        channel_id: chat.id.clone()
+        post_id: m.id.clone()
+        key: key.clone()
+        add: !already
+    })
+}
+
 /// Rebuilds the 3-tier hybrid fuzzy search index from all currently visible workspace state.
 pub fn AppState.rebuild_search_index(mut s: AppState) {
-    let p2p_files: Vec<(str, str)> = []
+    s.index_stale = false
+    let p2p_files: Vec<(str, str, str)> = []
     for tr in s.p2p_transfers {
-        p2p_files.push((tr.filename.clone(), tr.peer_name.clone()))
+        p2p_files.push((tr.filename.clone(), tr.peer_name.clone(), tr.peer_id.clone()))
     }
     s.search_index.rebuild_workspace(
         s.teams,
         s.all_channels,
         s.all_posts,
         s.users,
+        s.chats,
         p2p_files,
+        s.me.id,
     )
     s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
     if s.search_selected >= s.search_hits.len() {
@@ -234,6 +471,14 @@ priv fn replace_posts_for_channel(mut all: Vec<bloodyteams.model.Post>, channel_
 
 /// Performs initial full bootstrap sync against the Teams API (`me`, `teams`, all channels, and all posts).
 pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
+    s.start_sync()
+    while s.is_syncing() { s.sync_step() }
+}
+
+pub fn AppState.is_syncing(s: AppState) -> bool { s.sync_next < s.sync_queue.len() }
+
+/// Loads what the first screen needs, and queues the rest of the workspace for `sync_step`.
+pub fn AppState.start_sync(mut s: AppState) needs { http.Client } {
     let me_res = try s.client.fetch_me()
     match me_res {
         .Ok(u) => {
@@ -242,7 +487,8 @@ pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
             s.error_banner = ""
         }
         .Err(e) => {
-            s.error_banner = "Auth/Profile sync failed: $e"
+            s.failed_effect = .Some(.RefreshWorkspace)
+            s.error_banner = "Couldn't sign in to Teams. ${e.explain()}"
             return
         }
     }
@@ -253,7 +499,8 @@ pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
             s.teams = move ts
         }
         .Err(e) => {
-            s.error_banner = "Failed to load Teams: $e"
+            s.failed_effect = .Some(.RefreshWorkspace)
+            s.error_banner = "Couldn't load your teams. ${e.explain()}"
             return
         }
     }
@@ -263,35 +510,46 @@ pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
     let team_ids: Vec<str> = []
     for t in s.teams { team_ids.push(t.id.clone()) }
 
-    for tid in move team_ids {
-        let ch_res = try s.client.fetch_channels(tid)
-        if ch_res is .Ok(chans) {
-            let chan_ids: Vec<str> = []
-            for ch in chans { chan_ids.push(ch.id.clone()) }
-            for ch in move chans { s.all_channels.push(move ch) }
-            for cid in move chan_ids {
-                let p_res = try s.client.fetch_posts(tid, cid, 50u64)
-                if p_res is .Ok(ps) {
-                    for p in move ps { s.all_posts.push(move p) }
-                }
-            }
-        }
-    }
+    s.sync_queue.clear()
+    s.sync_next = 0u64
+    for tid in move team_ids { s.sync_queue.push(.Channels { team_id: move tid }) }
 
-    // Build user roster from me + post/reply authors
+    match try s.client.fetch_chats() {
+        .Ok(cs) => {
+            s.merge_chats(move cs)
+            s.chats_error = ""
+        }
+        // Some accounts allow teams but not chats, so this doesn't stop the rest from loading
+        .Err(e) => s.chats_error = "Couldn't load your chats. ${e.explain()}"
+    }
+    if s.selected_chat >= s.chats.len() { s.selected_chat = 0u64 }
+
     s.users = [s.me.clone()]
-    for p in s.all_posts {
-        let exists = for u in s.users {
-            if u.id == p.sender_id { break true }
-        } else { false }
-        if !exists && !p.sender_id.is_empty() {
-            s.users.push(bloodyteams.model.UserProfile {
-                id: p.sender_id.clone()
-                display_name: p.sender_name.clone()
-                presence: .Available
-            })
+    for ci in 0..s.chats.len() {
+        for mi in 0..s.chats[ci].members.len() {
+            let m = s.chats[ci].members[mi].clone()
+            note_user(mut s, m.id, m.display_name)
         }
     }
+    refresh_presence(mut s)
+
+    s.selected_team = 0u64
+    s.selected_channel = 0u64
+    s.selected_post = 0u64
+    s.sync_step()
+    if s.current_channel() is .Some(ch) { sync_posts(mut s, ch.team_id, ch.id) }
+}
+
+/// Adds someone to the list of known people.
+priv fn note_user(mut s: AppState, id: str, name: str) {
+    if id.is_empty() { return }
+    for u in s.users {
+        if u.id == id { return }
+    }
+    s.users.push(bloodyteams.model.UserProfile { id: id.clone(), display_name: name.clone(), presence: .Offline })
+}
+
+priv fn refresh_presence(mut s: AppState) needs { http.Client } {
     let uids: Vec<str> = []
     for u in s.users { uids.push(u.id.clone()) }
     if (try s.client.fetch_presence(uids)) is .Ok(pres_list) {
@@ -302,12 +560,154 @@ pub fn AppState.bootstrap_sync(mut s: AppState) needs { http.Client } {
             if s.me.id == pair.0 { s.me.presence = pair.1 }
         }
     }
+}
 
-    s.selected_team = 0u64
-    s.selected_channel = 0u64
-    s.selected_post = 0u64
-    s.status_notice = "Synced ${s.teams.len()} teams · ${s.all_channels.len()} channels · ${s.all_posts.len()} posts"
-    s.rebuild_search_index()
+/// Loads a channel's posts unless it already has some.
+priv fn sync_posts(mut s: AppState, team_id: str, channel_id: str) needs { http.Client } {
+    for p in s.all_posts {
+        if p.channel_id == channel_id { return }
+    }
+    match try s.client.fetch_posts(team_id, channel_id, 50u64) {
+        .Ok(ps) => {
+            for p in ps { note_user(mut s, p.sender_id, p.sender_name) }
+            for p in move ps { s.all_posts.push(move p) }
+        }
+        .Err(e) => stop_sync_if_limited(mut s, e)
+    }
+}
+
+/// Teams asked for fewer requests, so leave the rest to load when it's opened.
+priv fn stop_sync_if_limited(mut s: AppState, e: bloodyteams.api.ApiError) {
+    if e is .RateLimited { .. } { s.sync_next = s.sync_queue.len() }
+}
+
+/// Runs the next request of the workspace load. A failed one is skipped, because opening that team
+/// or channel asks again and shows the error.
+pub fn AppState.sync_step(mut s: AppState) needs { http.Client } {
+    if !s.is_syncing() { return }
+    let step = s.sync_queue[s.sync_next].clone()
+    s.sync_next += 1u64
+    s.index_stale = true
+    match move step {
+        .Channels { team_id } => {
+            match try s.client.fetch_channels(team_id) {
+                .Ok(chans) => {
+                    for ch in chans { s.sync_queue.push(.Posts { team_id: team_id.clone(), channel_id: ch.id.clone() }) }
+                    replace_channels_for_team(mut s.all_channels, team_id, move chans)
+                }
+                .Err(e) => stop_sync_if_limited(mut s, e)
+            }
+        }
+        .Posts { team_id, channel_id } => sync_posts(mut s, team_id, channel_id)
+    }
+    if !s.is_syncing() {
+        refresh_presence(mut s)
+        s.status_notice = "Synced ${s.teams.len()} teams · ${s.all_channels.len()} channels · ${s.all_posts.len()} posts"
+        s.rebuild_search_index()
+    }
+}
+
+/// Text for the status line: loading progress, or the latest notice.
+pub fn AppState.status_line(s: AppState) -> str {
+    if s.is_syncing() { "Loading your teams, ${s.sync_next * 100u64 / s.sync_queue.len()}% done" } else { s.status_notice.clone() }
+}
+
+/// Loads the open channel if the background load hasn't reached it yet.
+priv fn ensure_loaded(mut s: AppState) {
+    if s.selected_team >= s.teams.len() { return }
+    let team_id = s.teams[s.selected_team].id.clone()
+    match s.current_channel() {
+        .Some(ch) => {
+            if s.active_posts().is_empty() { s.pending_effects.push(.LoadPosts { team_id, channel_id: ch.id }) }
+        }
+        .None => s.pending_effects.push(.LoadChannels { team_id })
+    }
+}
+
+/// Brings search up to date with what has loaded since it was last built.
+priv fn refresh_index(mut s: AppState) {
+    if s.index_stale { s.rebuild_search_index() }
+}
+
+/// Takes in a freshly fetched chat list, newest conversation first. Loaded messages, what's been
+/// read here, and the open chat all stay as they are.
+pub fn AppState.merge_chats(mut s: AppState, move fetched: Vec<bloodyteams.model.Chat>) {
+    let open_id = match s.current_chat() {
+        .Some(c) => c.id
+        .None => ""
+    }
+    let old = std.mem.take(mut s.chats)
+    for c in move fetched {
+        for o in old {
+            if o.id != c.id { continue }
+            c.messages = o.messages.clone()
+            c.loaded = o.loaded
+            if bloodyteams.model.is_later(o.last_read_at, c.last_read_at) { c.last_read_at = o.last_read_at.clone() }
+            break
+        }
+        s.chats.push(move c)
+        let i = s.chats.len() - 1
+        while i > 0 && bloodyteams.model.is_later(s.chats[i].last_at, s.chats[i - 1].last_at) {
+            s.chats.swap(i - 1, i)
+            i -= 1
+        }
+    }
+    s.selected_chat = 0u64
+    let found = false
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == open_id {
+            s.selected_chat = i
+            found = true
+            break
+        }
+    }
+    // The open chat is gone, so its draft has nobody to go to
+    if !found { s.chat_draft = "" }
+}
+
+/// Checks for new chat messages, and for new conversations when `with_list` is set. Returns whether
+/// anything changed. Failures stay quiet, because the next check is seconds away.
+pub fn AppState.poll_chats(mut s: AppState, with_list: bool) -> bool needs { http.Client } {
+    if s.me.id.is_empty() { return false }
+    let changed = false
+    if with_list {
+        if (try s.client.fetch_chats()) is .Ok(cs) {
+            let before = s.chats.clone()
+            s.merge_chats(move cs)
+            s.chats_error = ""
+            changed = s.chats != before
+        }
+    }
+    let .Some(open) = s.current_chat() else { return changed }
+    if s.view != .Chats || !open.loaded { return changed }
+    if (try s.client.fetch_chat_messages(open.id, 50u64)) is .Ok(ms) {
+        if ms != open.messages {
+            let i = s.selected_chat
+            if ms.len() > 0u64 {
+                let last = ms[ms.len() - 1].clone()
+                let had_last = open.messages.len() > 0u64 && open.messages[open.messages.len() - 1].id == last.id
+                if !had_last { s.chat_arrived = true }
+                note_last_message(mut s.chats[i], last)
+            }
+            s.chats[i].messages = move ms
+            s.index_stale = true
+            changed = true
+        }
+        s.chats[s.selected_chat].last_read_at = s.chats[s.selected_chat].last_at.clone()
+    }
+    changed
+}
+
+/// Updates a chat's list preview after a message.
+priv fn note_last_message(mut c: bloodyteams.model.Chat, m: bloodyteams.model.ChatMessage) {
+    c.last_text = if m.deleted { "This message was deleted." } else { m.body_text.clone() }
+    c.last_sender_id = m.sender_id.clone()
+    c.last_at = m.created_at.clone()
+}
+
+/// Whether this effect talks to Teams, so a success clears an earlier connection error.
+priv fn BackendEffect.is_network(e: BackendEffect) -> bool {
+    !(e is .P2pSendDemo { .. } | .LoadChats | .SaveSettings | .OpenLink { .. })
 }
 
 /// Executes all pending HTTP API effects against `s.client` and reconciles UI state cleanly.
@@ -317,17 +717,31 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
     let queue = std.mem.take(mut s.pending_effects)
     let remaining: Vec<BackendEffect> = []
     let changed_search = false
+    let touched_network = false
+    let errors_before = std.mem.take(mut s.error_banner)
+    // First failure of this batch, so a later success doesn't hide it.
+    let failure: Option<(str, BackendEffect)> = .None
 
     for eff in move queue {
+        let again = eff.clone()
+        if again.is_network() { touched_network = true }
         match move eff {
             .LoadChannels { team_id } => {
                 match try s.client.fetch_channels(team_id) {
                     .Ok(chans) => {
+                        // Its channels weren't known when it was opened, so its posts weren't asked for
+                        let first_time = for ch in s.all_channels {
+                            if ch.team_id == team_id { break false }
+                        } else { true }
+                        let is_open = s.selected_team < s.teams.len() && s.teams[s.selected_team].id == team_id
+                        if first_time && is_open && !chans.is_empty() {
+                            remaining.push(.LoadPosts { team_id: team_id.clone(), channel_id: chans[0].id.clone() })
+                        }
                         replace_channels_for_team(mut s.all_channels, team_id, move chans)
                         s.error_banner = ""
                         changed_search = true
                     }
-                    .Err(e) => s.error_banner = "Failed to load channels: $e"
+                    .Err(e) => s.error_banner = "Couldn't load channels. ${e.explain()}"
                 }
             }
             .LoadPosts { team_id, channel_id } => {
@@ -337,13 +751,15 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                         s.error_banner = ""
                         changed_search = true
                     }
-                    .Err(e) => s.error_banner = "Failed to load posts: $e"
+                    .Err(e) => s.error_banner = "Couldn't load posts. ${e.explain()}"
                 }
             }
             .CreatePost { team_id, channel_id, subject, body, importance } => {
                 match try s.client.create_post(team_id, channel_id, subject, body, importance) {
                     .Ok(created) => {
-                        s.all_posts.push(move created)
+                        // Teams lists the newest post first
+                        let _ = try s.all_posts.insert(0u64, move created)
+                        s.selected_post = 0u64
                         s.draft_subject = ""
                         s.draft_body = ""
                         s.draft_importance = .Normal
@@ -355,7 +771,7 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                     }
                     .Err(e) => {
                         // Preserve drafts so user does not lose their post on failure!
-                        s.error_banner = "Failed to publish post: $e"
+                        s.error_banner = "Couldn't publish your post. Your draft is safe. ${e.explain()}"
                     }
                 }
             }
@@ -376,7 +792,7 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                         changed_search = true
                     }
                     .Err(e) => {
-                        s.error_banner = "Failed to send reply: $e"
+                        s.error_banner = "Couldn't send your reply. Your draft is safe. ${e.explain()}"
                     }
                 }
             }
@@ -393,7 +809,7 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                         s.status_notice = "Post deleted"
                         changed_search = true
                     }
-                    .Err(e) => s.error_banner = "Failed to delete post: $e"
+                    .Err(e) => s.error_banner = "Couldn't delete the post. ${e.explain()}"
                 }
             }
             .ToggleReaction { channel_id, post_id, key, add } => {
@@ -406,9 +822,17 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                                 break
                             }
                         }
+                        for i in 0..s.chats.len() {
+                            if s.chats[i].id != channel_id { continue }
+                            for j in 0..s.chats[i].messages.len() {
+                                if s.chats[i].messages[j].id == post_id {
+                                    let _ = bloodyteams.model.toggle_reaction_list(mut s.chats[i].messages[j].reactions, key, me_id)
+                                }
+                            }
+                        }
                         s.error_banner = ""
                     }
-                    .Err(e) => s.error_banner = "Failed to toggle reaction: $e"
+                    .Err(e) => s.error_banner = "Couldn't update your reaction. ${e.explain()}"
                 }
             }
             .SetPresence { status } => {
@@ -422,20 +846,125 @@ pub fn AppState.flush_api_effects(mut s: AppState) needs { http.Client } {
                         s.status_notice = "Status set to ${status.label()}"
                         changed_search = true
                     }
-                    .Err(e) => s.error_banner = "Failed to update presence: $e"
+                    .Err(e) => s.error_banner = "Couldn't change your status. ${e.explain()}"
                 }
             }
             .RefreshWorkspace => {
                 s.bootstrap_sync()
                 changed_search = false
             }
-            .P2pSendDemo { peer_idx } => {
-                remaining.push(.P2pSendDemo { peer_idx })
+            .LoadChats => {
+                match try s.client.fetch_chats() {
+                    .Ok(cs) => {
+                        s.merge_chats(move cs)
+                        s.chats_error = ""
+                        changed_search = true
+                    }
+                    .Err(e) => s.chats_error = "Couldn't load your chats. ${e.explain()}"
+                }
             }
+            .LoadChat { chat_id } => {
+                match try s.client.fetch_chat_messages(chat_id, 50u64) {
+                    .Ok(ms) => {
+                        for i in 0..s.chats.len() {
+                            if s.chats[i].id != chat_id { continue }
+                            if !ms.is_empty() {
+                                let last = ms[ms.len() - 1]
+                                note_last_message(mut s.chats[i], last)
+                                s.chats[i].last_read_at = last.created_at.clone()
+                            }
+                            s.chats[i].messages = move ms
+                            s.chats[i].loaded = true
+                            break
+                        }
+                        s.chat_to_end = true
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Couldn't load this chat. ${e.explain()}"
+                }
+            }
+            .SendChatMessage { chat_id, body } => {
+                match try s.client.send_chat_message(chat_id, body) {
+                    .Ok(sent) => {
+                        for i in 0..s.chats.len() {
+                            if s.chats[i].id == chat_id {
+                                note_last_message(mut s.chats[i], sent)
+                                s.chats[i].messages.push(sent.clone())
+                                break
+                            }
+                        }
+                        s.chat_draft = ""
+                        s.chat_to_end = true
+                        changed_search = true
+                    }
+                    .Err(e) => s.error_banner = "Couldn't send your message. It's still in the box. ${e.explain()}"
+                }
+            }
+            .StartChat { user_id } => {
+                match try s.client.start_chat(user_id) {
+                    .Ok(chat_id) => {
+                        let at = for i in 0..s.chats.len() {
+                            if s.chats[i].id == chat_id { break i }
+                        } else {
+                            let name = for u in s.users {
+                                if u.id == user_id { break u.display_name.clone() }
+                            } else { "" }
+                            s.chats.push(bloodyteams.model.Chat {
+                                id: chat_id
+                                members: [
+                                    bloodyteams.model.ChatMember { id: s.me.id.clone(), display_name: s.me.display_name.clone() },
+                                    bloodyteams.model.ChatMember { id: user_id, display_name: move name },
+                                ]
+                                loaded: true
+                            })
+                            s.chats.len() - 1
+                        }
+                        s.view = .Chats
+                        s.popup = .None
+                        s.drawer = .Closed
+                        s.chat_draft = ""
+                        s.selected_chat = at
+                        s.chat_to_end = true
+                    }
+                    .Err(e) => s.error_banner = "Couldn't start the chat. ${e.explain()}"
+                }
+            }
+            .P2pSendDemo { peer_id } => {
+                remaining.push(.P2pSendDemo { peer_id })
+            }
+            .SaveSettings => remaining.push(.SaveSettings)
+            .OpenLink { url } => remaining.push(.OpenLink { url })
+        }
+        if failure is .None && !s.error_banner.is_empty() {
+            failure = .Some((s.error_banner.clone(), move again))
+        }
+        s.error_banner = ""
+    }
+    match move failure {
+        .Some((text, effect)) => {
+            s.error_banner = move text
+            s.failed_effect = .Some(move effect)
+        }
+        .None => {
+            if touched_network { s.failed_effect = .None } else { s.error_banner = move errors_before }
         }
     }
     s.pending_effects = move remaining
-    if changed_search { s.rebuild_search_index() }
+    // Search is rebuilt when it's next opened, unless it's open now
+    if changed_search {
+        s.index_stale = true
+        if s.modal == .Search { s.rebuild_search_index() }
+    }
+}
+
+/// ID of the newest message in the one-on-one chat with `user_id`, or empty.
+priv fn last_message_with(s: AppState, user_id: str) -> str {
+    for c in s.chats {
+        if c.other_member(s.me.id) is .Some(m) && m.id == user_id && !c.messages.is_empty() {
+            return c.messages[c.messages.len() - 1].id.clone()
+        }
+    }
+    ""
 }
 
 /// Flushes queued P2P demo transfers over a real local loopback TCP socket with SHA-256 verification.
@@ -447,9 +976,12 @@ pub fn AppState.flush_p2p_effects(mut s: AppState) needs { std.sys.Net, std.task
 
     for eff in move queue {
         match move eff {
-            .P2pSendDemo { peer_idx } => {
-                if peer_idx < s.p2p_peers.len() {
-                    let peer_name = s.p2p_peers[peer_idx].display_name.clone()
+            .P2pSendDemo { peer_id } => {
+                let peer = for p in s.p2p_peers {
+                    if p.peer_id == peer_id && p.online { break Option<str>.Some(p.display_name.clone()) }
+                } else { Option<str>.None }
+                if peer is .None { show_error(mut s, "They're not on your network any more, so the file wasn't sent.") }
+                if peer is .Some(peer_name) {
                     let payload = std.bytes.of_str("BloodyTeams P2P Verified Artifact — Team Snapshot v0.1.0\nSHA-256 chunked over BTP2 TCP.")
                     let fname = "bloodyteams-snapshot-${s.p2p_transfers.len() + 1}.txt"
                     let xfer_id = "xfer-${s.p2p_transfers.len() + 1}"
@@ -482,18 +1014,21 @@ pub fn AppState.flush_p2p_effects(mut s: AppState) needs { std.sys.Net, std.task
                             s.p2p_transfers.push(bloodyteams.p2p.TransferItem {
                                 id: move xfer_id
                                 filename: move fname
-                                peer_name: move peer_name
+                                peer_name: peer_name.clone()
                                 size_bytes: nbytes
                                 bytes_done: nbytes
                                 sha256_short: move short_hash
                                 incoming: false
                                 status: .Verified
+                                peer_id: peer_id.clone()
+                                after_message_id: last_message_with(s, peer_id)
                             })
-                            s.status_notice = "P2P transfer verified via SHA-256"
+                            s.status_notice = "File sent"
+                            s.chat_to_end = true
                             changed = true
                         }
                         .None => {
-                            s.error_banner = "P2P transfer failed"
+                            show_error(mut s, "The file wasn't sent. Check that the other computer is still online.")
                         }
                     }
                 }
@@ -502,12 +1037,52 @@ pub fn AppState.flush_p2p_effects(mut s: AppState) needs { std.sys.Net, std.task
         }
     }
     s.pending_effects = move remaining
-    if changed { s.rebuild_search_index() }
+    if changed { s.index_stale = true }
+}
+
+/// Writes preferences to `path` if a save is queued. On failure the choice still applies to this session.
+pub fn AppState.flush_settings_effects(mut s: AppState, path: Option<str>) needs { std.sys.Fs } {
+    let queue = std.mem.take(mut s.pending_effects)
+    let remaining: Vec<BackendEffect> = []
+    let save = false
+    for eff in move queue {
+        match move eff {
+            .SaveSettings => save = true
+            other => remaining.push(move other)
+        }
+    }
+    s.pending_effects = move remaining
+    if !save { return }
+    let saved = match path {
+        .Some(p) => (try bloodyteams.settings.save_settings(p, s.settings())).is_ok()
+        .None => false
+    }
+    if !saved {
+        s.failed_effect = .Some(.SaveSettings)
+        s.error_banner = "Couldn't save your settings. They'll last until you close the app."
+    }
+}
+
+/// Opens queued attachment links in the system browser.
+pub fn AppState.flush_link_effects(mut s: AppState) needs { std.sys.Process } {
+    let queue = std.mem.take(mut s.pending_effects)
+    let remaining: Vec<BackendEffect> = []
+    for eff in move queue {
+        match move eff {
+            .OpenLink { url } => {
+                if !open_url(url) { show_error(mut s, "Couldn't open this file in your browser.") }
+            }
+            other => remaining.push(move other)
+        }
+    }
+    s.pending_effects = move remaining
 }
 
 /// Switches to a Team by index and queues channel & post refresh effects.
 priv fn select_team_idx(mut s: AppState, idx: u64) {
     if idx >= s.teams.len() { return }
+    s.popup = .None
+    s.view = .Teams
     s.selected_team = idx
     s.selected_channel = 0u64
     s.selected_post = 0u64
@@ -524,6 +1099,7 @@ priv fn select_team_idx(mut s: AppState, idx: u64) {
 priv fn select_channel_idx(mut s: AppState, idx: u64) {
     let chans = s.active_channels()
     if idx >= chans.len() { return }
+    s.popup = .None
     s.selected_channel = idx
     s.selected_post = 0u64
     s.open_thread_post_id = ""
@@ -537,7 +1113,28 @@ priv fn select_channel_idx(mut s: AppState, idx: u64) {
 /// Jumps directly to a SearchHit's Team, Channel, and optional Post Thread.
 priv fn jump_to_hit(mut s: AppState, hit: bloodyteams.search.SearchHit) {
     s.modal = .None
+    s.popup = .None
     s.vim.enter_normal()
+    match hit.kind {
+        .User => {
+            open_chat_with(mut s, hit.channel_id)
+            return
+        }
+        .File if hit.team_id.is_empty() => {
+            open_chat_with(mut s, hit.channel_id)
+            return
+        }
+        .Chat => {
+            for i in 0..s.chats.len() {
+                if s.chats[i].id == hit.channel_id {
+                    select_chat_idx(mut s, i)
+                    break
+                }
+            }
+            return
+        }
+        _ => s.view = .Teams
+    }
     if !hit.team_id.is_empty() {
         for ti in 0..s.teams.len() {
             if s.teams[ti].id == hit.team_id {
@@ -565,20 +1162,20 @@ priv fn jump_to_hit(mut s: AppState, hit: bloodyteams.search.SearchHit) {
                 break
             }
         }
-    } else if hit.kind == .File {
-        s.drawer = .P2p
     }
+    ensure_loaded(mut s)
     s.status_notice = "Jumped to ${hit.title}"
 }
 
 priv fn apply_vim_command(mut s: AppState, move cmd: bloodyteams.vim.VimCommand, mut cmds: ui.Cmds<Msg>) {
+    refresh_index(mut s)
     match move cmd {
         .SwitchTeam { query } => {
             let hits = s.search_index.query(query, .Teams, 1u64)
             if !hits.is_empty() {
                 jump_to_hit(mut s, hits[0].clone())
             } else {
-                s.error_banner = "No team matching '$query'"
+                show_error(mut s, "No team matching '$query'")
             }
         }
         .SwitchChannel { query } => {
@@ -586,30 +1183,40 @@ priv fn apply_vim_command(mut s: AppState, move cmd: bloodyteams.vim.VimCommand,
             if !hits.is_empty() {
                 jump_to_hit(mut s, hits[0].clone())
             } else {
-                s.error_banner = "No channel matching '$query'"
+                show_error(mut s, "No channel matching '$query'")
             }
         }
         .NewPost { subject } => {
             s.composer_open = true
             s.draft_subject = move subject
             s.vim.enter_insert()
-            cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-body-field"))
+            cmds.focus(post_body_id())
         }
         .Search { query } => {
             s.modal = .Search
             s.search_query = move query
             s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
             s.vim.mode = .Search
-            cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+            cmds.focus(search_input_id())
         }
         .SetStatus { status } => {
             s.pending_effects.push(.SetPresence { status })
         }
-        .OpenP2p => {
-            s.drawer = .P2p
-            s.status_notice = "Opened P2P File Sharing Drawer"
+        .OpenChat { query } => {
+            if query.is_empty() {
+                select_chat_idx(mut s, s.selected_chat)
+                s.view = .Chats
+                return
+            }
+            let hits = s.search_index.query(query, .Users, 1u64)
+            if hits.is_empty() {
+                show_error(mut s, "Nobody here is called '$query'")
+            } else {
+                open_chat_with(mut s, hits[0].channel_id)
+            }
         }
         .ToggleHelp => {
+            s.popup = .None
             s.modal = if s.modal == .Help { .None } else { .Help }
         }
         .Refresh => {
@@ -617,7 +1224,7 @@ priv fn apply_vim_command(mut s: AppState, move cmd: bloodyteams.vim.VimCommand,
         }
         .Quit => cmds.quit()
         .Unknown { raw } => {
-            s.error_banner = "Unknown Vim command: :$raw"
+            show_error(mut s, "Unknown Vim command: :$raw")
         }
     }
 }
@@ -650,20 +1257,66 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
             s.open_thread_post_id = ""
             if s.vim.pane == .ThreadDrawer { s.vim.pane = .PostFeed }
         }
-        .ToggleP2pDrawer => {
-            s.drawer = if s.drawer == .P2p { .Closed } else { .P2p }
+
+        .ShowChats => {
+            s.view = .Chats
+            select_chat_idx(mut s, s.selected_chat)
+        }
+        .ReloadChats => s.pending_effects.push(.LoadChats)
+        .SelectChat { idx } => select_chat_idx(mut s, idx)
+        .ChatDraftChanged { text } => {
+            s.chat_draft = move text
+            s.vim.enter_insert()
+        }
+        .SendChat => {
+            let .Some(chat) = s.current_chat() else { return move cmds }
+            if s.chat_draft.trim().is_empty() {
+                cmds.focus(chat_field_id())
+                return move cmds
+            }
+            s.popup = .None
+            s.pending_effects.push(.SendChatMessage { chat_id: chat.id, body: bloodyteams.model.expand_shortcodes(s.chat_draft) })
+        }
+        .ToggleChatEmotes => s.popup = if s.popup == .ChatEmotes { .None } else { .ChatEmotes }
+        .OpenMessageReactions { msg_idx } => {
+            let .Some(chat) = s.current_chat() else { return move cmds }
+            if msg_idx < chat.messages.len() && !chat.messages[msg_idx].deleted {
+                let want = Popup.Reactions { post_id: chat.messages[msg_idx].id.clone() }
+                // The picker opens under the message, which may be the last one
+                if msg_idx + 1 == chat.messages.len() { s.chat_to_end = true }
+                s.popup = if s.popup == want { .None } else { move want }
+            }
+        }
+        .PickMessageReaction { msg_idx, key } => {
+            s.popup = .None
+            queue_message_reaction(mut s, msg_idx, key)
+        }
+        .SendFileInChat => {
+            let .Some(chat) = s.current_chat() else { return move cmds }
+            match s.chat_peer(chat) {
+                .Some(peer) => s.pending_effects.push(.P2pSendDemo { peer_id: peer.peer_id })
+                .None => show_error(mut s, "You can only send files to someone on your network.")
+            }
+        }
+        .NewChat => {
+            let next = update_state(mut s, .OpenSearch, move cmds)
+            return update_state(mut s, .SetSearchFilter { filter: .Users }, move next)
         }
 
         .ToggleNewPostComposer => {
             s.composer_open = !s.composer_open
             if s.composer_open {
                 s.vim.enter_insert()
-                cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-subject-field"))
+                cmds.focus(post_subject_id())
             } else {
                 s.vim.enter_normal()
             }
         }
         .CancelNewPostComposer => {
+            if s.popup != .None {
+                s.popup = .None
+                return move cmds
+            }
             s.composer_open = false
             s.vim.enter_normal()
             cmds.focus(ui.Id.none())
@@ -681,18 +1334,19 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
         }
         .SubmitNewPost => {
             let .Some(ch) = s.current_channel() else {
-                s.error_banner = "Select a channel before publishing a post"
+                show_error(mut s, "Select a channel before publishing a post")
                 return move cmds
             }
             if s.draft_body.trim().is_empty() {
-                s.error_banner = "Post body cannot be empty"
+                show_error(mut s, "Write a message before you publish.")
+                cmds.focus(post_body_id())
                 return move cmds
             }
             s.pending_effects.push(.CreatePost {
                 team_id: ch.team_id
                 channel_id: ch.id
-                subject: s.draft_subject.clone()
-                body: s.draft_body.clone()
+                subject: bloodyteams.model.expand_shortcodes(s.draft_subject)
+                body: bloodyteams.model.expand_shortcodes(s.draft_body)
                 importance: s.draft_importance
             })
         }
@@ -703,72 +1357,105 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
         }
         .SubmitReply => {
             let .Some(post) = s.open_thread_post() else {
-                s.error_banner = "No post thread open"
+                show_error(mut s, "No post thread open")
                 return move cmds
             }
             if s.reply_draft.trim().is_empty() {
-                s.error_banner = "Reply body cannot be empty"
+                show_error(mut s, "Write a reply before you send it.")
+                cmds.focus(reply_body_id())
                 return move cmds
             }
             s.pending_effects.push(.CreateReply {
                 team_id: post.team_id
                 channel_id: post.channel_id
                 post_id: post.id
-                body: s.reply_draft.clone()
+                body: bloodyteams.model.expand_shortcodes(s.reply_draft)
             })
         }
 
-        .ToggleReaction { post_idx, key } => {
+        .ToggleReaction { post_idx, key } => queue_reaction(mut s, post_idx, key)
+        .OpenReactions { post_idx } => {
             let posts = s.active_posts()
-            if post_idx < posts.len() {
-                let p = posts[post_idx]
-                let already = for r in p.reactions {
-                    if r.key == key && r.reacted_by_me { break true }
-                } else { false }
-                s.pending_effects.push(.ToggleReaction {
-                    channel_id: p.channel_id.clone()
-                    post_id: p.id.clone()
-                    key: move key
-                    add: !already
-                })
+            if post_idx < posts.len() && !posts[post_idx].deleted {
+                let want = Popup.Reactions { post_id: posts[post_idx].id.clone() }
+                s.selected_post = post_idx
+                s.popup = if s.popup == want { .None } else { move want }
             }
         }
-        .DeletePost { post_idx } => {
+        .PickReaction { post_idx, key } => {
+            s.popup = .None
+            queue_reaction(mut s, post_idx, key)
+        }
+        .TogglePostEmotes => s.popup = if s.popup == .PostEmotes { .None } else { .PostEmotes }
+        .ToggleReplyEmotes => s.popup = if s.popup == .ReplyEmotes { .None } else { .ReplyEmotes }
+        .InsertEmote { key } => {
+            if s.popup == .PostEmotes {
+                s.draft_body = bloodyteams.model.append_shortcode(s.draft_body, key)
+                cmds.focus(post_body_id())
+            } else if s.popup == .ChatEmotes {
+                s.chat_draft = bloodyteams.model.append_shortcode(s.chat_draft, key)
+                cmds.focus(chat_field_id())
+            } else if s.popup == .ReplyEmotes {
+                s.reply_draft = bloodyteams.model.append_shortcode(s.reply_draft, key)
+                cmds.focus(reply_body_id())
+            }
+            s.popup = .None
+        }
+        .ClosePopup => s.popup = .None
+
+        .AskDeletePost { post_idx } => {
             let posts = s.active_posts()
-            if post_idx < posts.len() {
-                let p = posts[post_idx]
-                s.pending_effects.push(.DeletePost {
-                    team_id: p.team_id.clone()
-                    channel_id: p.channel_id.clone()
-                    post_id: p.id.clone()
-                })
+            if post_idx < posts.len() && posts[post_idx].sender_id == s.me.id && !posts[post_idx].deleted {
+                s.popup = .None
+                s.delete_post_id = posts[post_idx].id.clone()
+                s.modal = .ConfirmDelete
+                cmds.focus(keep_post_id())
+            }
+        }
+        .ConfirmDeletePost => {
+            if s.modal != .ConfirmDelete { return move cmds }
+            s.modal = .None
+            cmds.focus(ui.Id.none())
+            for p in s.all_posts {
+                if p.id == s.delete_post_id {
+                    s.pending_effects.push(.DeletePost {
+                        team_id: p.team_id.clone()
+                        channel_id: p.channel_id.clone()
+                        post_id: p.id.clone()
+                    })
+                    break
+                }
+            }
+            s.delete_post_id = ""
+        }
+        .OpenAttachment { url } => {
+            if is_openable_url(url) {
+                s.pending_effects.push(.OpenLink { url })
+            } else {
+                show_error(mut s, "This file has no link that's safe to open.")
             }
         }
 
+        .ToggleStatusMenu => s.popup = if s.popup == .StatusMenu { .None } else { .StatusMenu }
         .SetPresence { status } => {
-            s.pending_effects.push(.SetPresence { status })
-        }
-        .CyclePresence => {
-            let next = match s.me.presence {
-                .Available => bloodyteams.model.PresenceStatus.Busy
-                .Busy => bloodyteams.model.PresenceStatus.DoNotDisturb
-                .DoNotDisturb => bloodyteams.model.PresenceStatus.Away
-                .Away | .BeRightBack | .Offline => bloodyteams.model.PresenceStatus.Available
-            }
-            s.pending_effects.push(.SetPresence { status: next })
+            s.popup = .None
+            if status != s.me.presence { s.pending_effects.push(.SetPresence { status }) }
         }
 
         .OpenSearch => {
+            refresh_index(mut s)
+            s.popup = .None
             s.modal = .Search
             s.vim.mode = .Search
             s.search_query = ""
             s.search_filter = .All
             s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
             s.search_selected = 0u64
-            cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+            cmds.focus(search_input_id())
         }
         .CloseModal => {
             s.modal = .None
+            s.delete_post_id = ""
             s.vim.enter_normal()
             cmds.focus(ui.Id.none())
         }
@@ -782,6 +1469,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
             s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
             s.search_selected = 0u64
         }
+        .MoveSearchSelection { delta } => {
+            s.search_selected = move_clamped(s.search_selected, delta, s.search_hits.len())
+        }
         .SelectSearchHit { idx } => {
             if idx < s.search_hits.len() {
                 let hit = s.search_hits[idx].clone()
@@ -791,14 +1481,32 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
         }
 
         .ToggleHelp => {
+            s.popup = .None
             s.modal = if s.modal == .Help { .None } else { .Help }
             if s.modal == .None { s.vim.enter_normal() }
+        }
+
+        .ToggleSettings => {
+            s.popup = .None
+            s.modal = if s.modal == .Settings { .None } else { .Settings }
+            s.vim.enter_normal()
+            cmds.focus(ui.Id.none())
+        }
+        .SetVimMotions { on } => {
+            if s.vim.enabled != on {
+                s.vim.enabled = on
+                // Drop any half-typed chord, command, or mode from before the switch
+                s.vim.enter_normal()
+                s.vim.pane = .PostFeed
+                s.pending_effects.push(.SaveSettings)
+            }
         }
 
         .VimCommandChanged { text } => {
             s.vim.command_buf = move text
         }
         .SubmitVimCommand => {
+            if !s.vim.enabled { return move cmds }
             let parsed = bloodyteams.vim.parse_command(s.vim.command_buf)
             s.vim.enter_normal()
             cmds.focus(ui.Id.none())
@@ -807,6 +1515,41 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
 
         .VimKey { ch, ctrl, cmd } => {
             let action = s.vim.handle_char(ch, ctrl, cmd)
+            // With chats open, the same motions move between chats and write to them
+            if s.view == .Chats {
+                match action {
+                    .MoveSelection { delta } if s.vim.pane != .ServerRail => {
+                        select_chat_idx(mut s, move_clamped(s.selected_chat, delta, s.chats.len()))
+                        return move cmds
+                    }
+                    .NextChannel | .PrevChannel => {
+                        let delta = if action is .NextChannel { 1i64 } else { -1i64 }
+                        select_chat_idx(mut s, move_clamped(s.selected_chat, delta, s.chats.len()))
+                        return move cmds
+                    }
+                    .NextUnread | .PrevUnread => {
+                        let me_id = s.me.id.clone()
+                        for i in 0..s.chats.len() {
+                            if s.chats[i].is_unread(me_id) {
+                                select_chat_idx(mut s, i)
+                                break
+                            }
+                        }
+                        return move cmds
+                    }
+                    .OpenSelected | .FocusComposer | .StartReply => {
+                        s.vim.enter_insert()
+                        cmds.focus(chat_field_id())
+                        return move cmds
+                    }
+                    .StartNewPost => {
+                        s.vim.enter_normal()
+                        return update_state(mut s, .NewChat, move cmds)
+                    }
+                    .ToggleLike | .YankSelected | .JumpTop | .JumpBottom | .JumpToIndex { .. } | .HalfPageDown | .HalfPageUp => return move cmds
+                    _ => ()
+                }
+            }
             match move action {
                 .Noop | .Pending => ()
                 .ModeChanged { .. } => {
@@ -890,31 +1633,17 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
                 }
                 .FocusComposer | .StartNewPost => {
                     s.composer_open = true
-                    cmds.focus(ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("post-subject-field"))
+                    cmds.focus(post_subject_id())
                 }
                 .StartReply => {
                     let posts = s.active_posts()
                     if s.selected_post < posts.len() {
                         s.open_thread_post_id = posts[s.selected_post].id.clone()
                         s.drawer = .Thread
-                        cmds.focus(ui.key("root").child("workspace").child("right-drawer").child("reply-composer").child("reply-body-field"))
+                        cmds.focus(reply_body_id())
                     }
                 }
-                .ToggleLike => {
-                    let posts = s.active_posts()
-                    if s.selected_post < posts.len() {
-                        let p = posts[s.selected_post]
-                        let already = for r in p.reactions {
-                            if r.key == "like" && r.reacted_by_me { break true }
-                        } else { false }
-                        s.pending_effects.push(.ToggleReaction {
-                            channel_id: p.channel_id.clone()
-                            post_id: p.id.clone()
-                            key: "like"
-                            add: !already
-                        })
-                    }
-                }
+                .ToggleLike => queue_reaction(mut s, s.selected_post, "like")
                 .YankSelected => {
                     let posts = s.active_posts()
                     if s.selected_post < posts.len() {
@@ -931,19 +1660,18 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
                     s.search_filter = .All
                     s.search_hits = s.search_index.query(s.search_query, s.search_filter, 20u64)
                     s.search_selected = 0u64
-                    cmds.focus(ui.key("root").child("search-modal").child("search-panel").child("search-input"))
+                    cmds.focus(search_input_id())
                 }
                 .OpenCommandBar => {
-                    cmds.focus(ui.key("root").child("workspace").child("feed-col").child("vim-bar").child("vim-cmd-field"))
+                    cmds.focus(vim_command_id(s.view))
                 }
                 .ToggleHelp => {
                     s.modal = if s.modal == .Help { .None } else { .Help }
                 }
-                .ToggleP2pDrawer => {
-                    s.drawer = if s.drawer == .P2p { .Closed } else { .P2p }
-                }
                 .CloseOverlay => {
-                    if s.modal != .None {
+                    if s.popup != .None {
+                        s.popup = .None
+                    } else if s.modal != .None {
                         s.modal = .None
                     } else if s.composer_open {
                         s.composer_open = false
@@ -962,16 +1690,58 @@ pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
             }
         }
 
-        .P2pSendToPeer { peer_idx } => {
-            s.pending_effects.push(.P2pSendDemo { peer_idx })
+        .RetryFailed => {
+            let failed = std.mem.take(mut s.failed_effect)
+            clear_error(mut s)
+            match move failed {
+                // Resend what is in the box now, not the copy that failed.
+                .Some(.CreatePost { .. }) => return update_state(mut s, .SubmitNewPost, move cmds)
+                .Some(.CreateReply { .. }) => return update_state(mut s, .SubmitReply, move cmds)
+                .Some(.SendChatMessage { .. }) => return update_state(mut s, .SendChat, move cmds)
+                .Some(eff) => s.pending_effects.push(move eff)
+                .None => ()
+            }
         }
-        .DismissError => {
-            s.error_banner = ""
-        }
+        .DismissError => clear_error(mut s)
         .Refresh => {
             s.pending_effects.push(.RefreshWorkspace)
         }
         .Quit => cmds.quit()
     }
     move cmds
+}
+
+/// Scrolls so that the row `item` of the list `list` is fully in view, or its top if it's too tall.
+priv fn reveal(mut scene: ui.Scene<Msg>, mut s: AppState, list: ui.Id, item: ui.Id) {
+    let .Some(view) = scene.rect_of(list) else { return }
+    let .Some(row) = scene.rect_of(item) else { return }
+    let below = row.y + row.h - (view.y + view.h)
+    let above = row.y - view.y
+    let dy = if above < 0.0 || row.h > view.h { above } else if below > 0.0 { below } else { 0.0 }
+    if dy == 0.0 { return }
+    scene.input_with(mut s, ui.Input.Wheel { x: view.x + view.w * 0.5, y: view.y + view.h * 0.5, dy }, draw_app, update_state)
+}
+
+/// Keeps a newly selected team, channel or post in view, and an open chat at its newest message
+/// when that was asked for. Call after `step`.
+pub fn settle_scroll(mut scene: ui.Scene<Msg>, mut s: AppState) {
+    if s.modal != .None { return }
+    if scene.rect_of(rail_scroll_id().child("team-row-0")) is .Some(first) { s.rail_top = first.y }
+    let now = Selection { team: s.selected_team, channel: s.selected_channel, post: s.selected_post }
+    if s.view == .Teams && now != s.revealed {
+        let was = s.revealed
+        s.revealed = now
+        if now.team != was.team { reveal(mut scene, mut s, rail_scroll_id(), rail_scroll_id().child("team-row-${now.team}")) }
+        reveal(mut scene, mut s, channel_scroll_id(), channel_scroll_id().child("chan-${now.channel}"))
+        reveal(mut scene, mut s, post_scroll_id(), post_scroll_id().child("post-${now.post}"))
+    }
+    if s.chat_arrived {
+        s.chat_arrived = false
+        // Someone reading further up keeps their place
+        if scene.scroll_range_of(chat_scroll_id()) is .Some(range) && range.most - scene.scroll_of(chat_scroll_id()) < 160.0 { s.chat_to_end = true }
+    }
+    if !s.chat_to_end { return }
+    s.chat_to_end = false
+    let .Some(at) = scene.rect_of(chat_scroll_id()) else { return }
+    scene.input_with(mut s, ui.Input.Wheel { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5, dy: 1_000_000.0 }, draw_app, update_state)
 }

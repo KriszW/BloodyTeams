@@ -1,0 +1,100 @@
+/// Direct messages: one-on-one and group chats, as returned by Microsoft Graph `/me/chats`.
+namespace bloodyteams.model
+
+/// Someone taking part in a chat.
+@derive(Eq, Show)
+pub struct ChatMember {
+    pub id: str
+    pub display_name: str
+}
+
+/// One message in a chat.
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub id: str
+    pub sender_id: str
+    pub sender_name: str
+    pub created_at: str
+    pub edited_at: Option<str> = .None
+    pub deleted: bool = false
+    pub body_html: str = ""
+    pub body_text: str = ""
+    pub reactions: Vec<Reaction> = []
+}
+
+/// A chat. `messages` is empty until the chat is opened, oldest first after that.
+@derive(Eq, Show)
+pub struct Chat {
+    pub id: str
+    pub topic: str = ""
+    pub is_group: bool = false
+    pub members: Vec<ChatMember> = []
+    pub last_text: str = ""
+    pub last_sender_id: str = ""
+    pub last_at: str = ""
+    /// When the signed-in user last read this chat, from Graph's `viewpoint`.
+    pub last_read_at: str = ""
+    pub messages: Vec<ChatMessage> = []
+    pub loaded: bool = false
+}
+
+/// The other person in a one-on-one chat.
+pub fn Chat.other_member(c: Chat, me_id: str) -> Option<ChatMember> {
+    if c.is_group { return .None }
+    for m in c.members {
+        if m.id != me_id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// What to call this chat: its topic, or the names of everyone else in it.
+pub fn Chat.title(c: Chat, me_id: str) -> str {
+    if !c.topic.trim().is_empty() { return c.topic.trim().clone() }
+    let names: Vec<str> = []
+    for m in c.members {
+        if m.id != me_id && !m.display_name.is_empty() { names.push(m.display_name.clone()) }
+    }
+    if names.is_empty() { "Chat" } else { std.text.join(names, ", ") }
+}
+
+/// Whether someone else wrote here since the signed-in user last read it.
+pub fn Chat.is_unread(c: Chat, me_id: str) -> bool {
+    if c.last_at.is_empty() || c.last_sender_id.is_empty() || c.last_sender_id == me_id { return false }
+    is_later(c.last_at, c.last_read_at)
+}
+
+/// Whether RFC 3339 UTC time `a` is after `b`, to the second. An empty `b` counts as never.
+pub fn is_later(a: str, b: str) -> bool {
+    let n = 19u64
+    if a.len() < n { return false }
+    if b.len() < n { return true }
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+    }
+    false
+}
+
+/// Newest reply that hasn't been deleted.
+pub fn Post.last_reply(p: Post) -> Option<Reply> {
+    let i = p.replies.len()
+    while i > 0 {
+        i -= 1
+        if !p.replies[i].deleted { return .Some(p.replies[i].clone()) }
+    }
+    .None
+}
+
+/// Shortens `text` to one line of at most `max_chars` characters, never splitting a character.
+pub fn one_line(text: str, max_chars: u64) -> str {
+    let flat = text.replace("\n", " ")
+    let count: u64 = 0
+    for i in 0..flat.len() {
+        let b = flat.byte(i)
+        let starts_char = b < 0x80u8 || b >= 0xC0u8
+        if starts_char {
+            if count == max_chars { return "${flat[0..i].trim()}…" }
+            count += 1
+        }
+    }
+    flat
+}

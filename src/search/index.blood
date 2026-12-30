@@ -17,6 +17,7 @@ pub enum EntityKind {
     Reply
     User
     File
+    Chat
 }
 
 /// Short display badge for search result rows.
@@ -27,7 +28,8 @@ pub fn EntityKind.badge(k: EntityKind) -> str {
         .Post => "POST"
         .Reply => "REPLY"
         .User => "USER"
-        .File => "P2P"
+        .File => "FILE"
+        .Chat => "DM"
     }
 }
 
@@ -40,6 +42,7 @@ pub fn EntityKind.boost(k: EntityKind) -> i64 {
         .User => 18i64
         .File => 15i64
         .Reply => 8i64
+        .Chat => 8i64
     }
 }
 
@@ -271,7 +274,10 @@ pub fn SearchIndex.rebuild_workspace(
     channels: Vec<bloodyteams.model.Channel>,
     posts: Vec<bloodyteams.model.Post>,
     users: Vec<bloodyteams.model.UserProfile>,
-    file_names: Vec<(str, str)>,
+    chats: Vec<bloodyteams.model.Chat>,
+    // Files sent directly between people: (filename, other person, their user ID).
+    p2p_files: Vec<(str, str, str)>,
+    me_id: str,
 ) {
     idx.clear()
     for t in teams {
@@ -282,7 +288,7 @@ pub fn SearchIndex.rebuild_workspace(
         for t in teams {
             if t.id == ch.team_id { team_label = t.display_name.clone(); break }
         }
-        let _ = idx.add(.Channel, ch.team_id, ch.id, "", "#${ch.display_name}", ch.description, "${ch.display_name} $team_label")
+        let _ = idx.add(.Channel, ch.team_id, ch.id, "", ch.display_name, ch.description, "${ch.display_name} $team_label")
     }
     for p in posts {
         let title = if p.subject.is_empty() { p.body_text.clone() } else { p.subject.clone() }
@@ -294,7 +300,7 @@ pub fn SearchIndex.rebuild_workspace(
         for ch in channels {
             if ch.id == p.channel_id { chan_label = ch.display_name.clone(); break }
         }
-        let _ = idx.add(.Post, p.team_id, p.channel_id, p.id, title, "by ${p.sender_name} · #$chan_label", "${p.body_text} $team_label $chan_label")
+        let _ = idx.add(.Post, p.team_id, p.channel_id, p.id, title, "by ${p.sender_name} in $chan_label", "${p.body_text} $team_label $chan_label")
         for rep in p.replies {
             let _ = idx.add(.Reply, p.team_id, p.channel_id, p.id, "Reply by ${rep.sender_name}", p.subject, "${rep.body_text} $team_label $chan_label")
         }
@@ -303,10 +309,17 @@ pub fn SearchIndex.rebuild_workspace(
         }
     }
     for u in users {
-        let _ = idx.add(.User, "", "", "", "@${u.display_name}", u.title, "${u.mail} ${u.presence.label()}")
+        let _ = idx.add(.User, "", u.id, "", u.display_name, u.title, "${u.mail} ${u.presence.label()}")
     }
-    for f in file_names {
-        let _ = idx.add(.File, "", "", "", f.0, "P2P Shared File · ${f.1}", f.0)
+    for c in chats {
+        let title = c.title(me_id)
+        for m in c.messages {
+            if m.deleted { continue }
+            let _ = idx.add(.Chat, "", c.id, m.id, bloodyteams.model.one_line(m.body_text, 60u64), "${m.sender_name} in $title", m.body_text)
+        }
+    }
+    for f in p2p_files {
+        let _ = idx.add(.File, "", f.2, "", f.0, "Shared directly with ${f.1}", f.0)
     }
 }
 
@@ -315,7 +328,7 @@ priv fn filter_matches(filter: SearchFilter, kind: EntityKind) -> bool {
         .All => true
         .Teams => kind == .Team
         .Channels => kind == .Channel
-        .Posts => kind == .Post || kind == .Reply
+        .Posts => kind == .Post || kind == .Reply || kind == .Chat
         .Users => kind == .User
         .Files => kind == .File
     }

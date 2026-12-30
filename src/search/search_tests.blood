@@ -10,7 +10,9 @@ priv fn build_sample_index() -> SearchIndex {
         db.channels,
         db.posts,
         db.users,
-        [("release-notes-v0.1.tar.gz", "Maya Lin"), ("crimson-design-kit.fig", "Sora Patel")],
+        db.chats,
+        [("release-notes-v0.1.tar.gz", "Maya Lin", "u-maya"), ("crimson-design-kit.fig", "Sora Patel", "u-sora")],
+        "u-alex",
     )
     idx
 }
@@ -24,16 +26,16 @@ test "happy: universal fuzzy search finds Teams, Channels, Posts, Replies, Users
     // Fuzzy subsequence match on channel + post (`arch`)
     let arch_hits = idx.query("arch", .All, 20u64)
     assert !arch_hits.is_empty()
-    assert arch_hits[0].kind == .Channel && arch_hits[0].title == "#architecture"
+    assert arch_hits[0].kind == .Channel && arch_hits[0].title == "architecture"
 
     // Shorthand `#` narrows strictly to Channels and ranks `#incident-response` #1
     let chan_hits = idx.query("#inc", .All, 10u64)
-    assert !chan_hits.is_empty() && chan_hits[0].kind == .Channel && chan_hits[0].title == "#incident-response"
+    assert !chan_hits.is_empty() && chan_hits[0].kind == .Channel && chan_hits[0].title == "incident-response"
     for h in chan_hits { assert h.kind == .Channel }
 
     // Shorthand `@` narrows strictly to Users and ranks `@Maya Lin` #1
     let user_hits = idx.query("@maya", .All, 10u64)
-    assert !user_hits.is_empty() && user_hits[0].kind == .User && user_hits[0].title == "@Maya Lin"
+    assert !user_hits.is_empty() && user_hits[0].kind == .User && user_hits[0].title == "Maya Lin"
     for h in user_hits { assert h.kind == .User }
 
     // Exact substring `'trigram` exercises trigram posting intersection!

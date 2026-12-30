@@ -24,7 +24,7 @@ USAGE:
   bloodyteams [OPTIONS]
 
 OPTIONS:
-  --mock               Run with built-in local Mock Microsoft Teams HTTP server (default)
+  --mock               Run with a built-in mock server and a large sample company (default)
   --server <URL>       Connect to a Teams or local mock API base URL
   --token <TOKEN>      Bearer token used for API authentication
   --version, -V        Print version information and exit
@@ -79,25 +79,36 @@ pub fn parse_args(args: Vec<str>) -> LaunchConfig {
     cfg
 }
 
+/// How often the open chat is checked for new messages. The chat list is checked every fifth time.
+priv const CHAT_POLL_NS: u64 = 3_000_000_000u64
+
 /// Launches the native GPU desktop window wired to `TeamsClient`.
 priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
-    std.sys.Net, std.tasks.Tasks, ui.WindowHost, http.Client
+    std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, http.Client
 } {
     let client = bloodyteams.api.TeamsClient.for_mock(base_url, token)
     let state = bloodyteams.ui.AppState.new(move client)
-    state.bootstrap_sync()
+    state.start_sync()
+    let prefs_path = bloodyteams.settings.settings_path()
+    if prefs_path is .Some(p) {
+        state.apply_settings(bloodyteams.settings.load_settings(p))
+    }
 
     let sh = ui.Window.open(1280.0, 820.0, "BloodyTeams", .Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     defer sh.close()
+    state.art = bloodyteams.ui.upload_art(mut sh)
 
     let scene = ui.Scene.new<bloodyteams.ui.Msg>(1280.0, 820.0)
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let text = ui.OutlineText {}
+    let polls: u64 = 0u64
+    let next_poll = std.perf.now_ns() + CHAT_POLL_NS
 
     loop {
         let kind = scene.step_host_with(state, mut sh, bloodyteams.ui.draw_app)
+        bloodyteams.ui.settle_scroll(mut scene, mut state)
         let active = scene.wants_frame()
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
             let _ = sh.present(mut scene, kind, active)
@@ -108,6 +119,20 @@ priv fn run_desktop_window(base_url: str, token: str) -> u8 needs {
         if !state.pending_effects.is_empty() {
             state.flush_api_effects()
             state.flush_p2p_effects()
+            state.flush_settings_effects(prefs_path.clone())
+            state.flush_link_effects()
+            scene.invalidate()
+        } else if std.perf.now_ns() >= next_poll {
+            if state.poll_chats(polls % 5u64 == 0u64) { scene.invalidate() }
+            polls += 1u64
+            next_poll = std.perf.now_ns() + CHAT_POLL_NS
+        } else if state.is_syncing() && !active {
+            // Load the rest of the workspace between frames, a few milliseconds at a time
+            let until = std.perf.now_ns() + 8_000_000u64
+            loop {
+                state.sync_step()
+                if !state.is_syncing() || std.perf.now_ns() >= until { break }
+            }
             scene.invalidate()
         }
     }
@@ -132,7 +157,7 @@ pub fn main() -> u8 {
         }
 
         if cfg.use_embedded_mock {
-            let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+            let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.enterprise())
             defer std.sync.Shared.release_mutex(move db)
             let stop = std.sync.Shared.new_atomic<bool>(false)
             defer std.sync.Shared.release_atomic(move stop)

@@ -11,6 +11,7 @@ priv fn make_offline_state() -> AppState {
     s.teams = db.teams
     s.all_channels = db.channels
     s.all_posts = db.posts
+    s.chats = db.chats
     s.rebuild_search_index()
     s
 }
@@ -23,7 +24,7 @@ test "happy: crimson_colors, presence_color, and vim_mode_color return distinct 
     assert vim_mode_color(c, .Command) != vim_mode_color(c, .Search)
 }
 
-test "happy: pure reducer toggles composer, P2P drawer, search filters, and Vim yank register" {
+test "happy: pure reducer toggles composer, thread drawer, search filters, and Vim yank register" {
     let s = make_offline_state()
     let cmds = ui.Cmds.new<Msg>()
 
@@ -33,12 +34,13 @@ test "happy: pure reducer toggles composer, P2P drawer, search filters, and Vim 
     let c2 = update_state(mut s, .CancelNewPostComposer, move c1)
     assert !s.composer_open && s.vim.mode == .Normal
 
-    let c3 = update_state(mut s, .ToggleP2pDrawer, move c2)
-    assert s.drawer == .P2p
+    let c3 = update_state(mut s, .OpenThread { idx: 0u64 }, move c2)
+    assert s.drawer == .Thread
 
     let c4 = update_state(mut s, .CloseDrawer, move c3)
     assert s.drawer == .Closed
 
+    s.vim.enabled = true
     // Vim chord `yy` yanks currently selected post body into register
     let c5 = update_state(mut s, .VimKey { ch: 121u32, ctrl: false, cmd: false }, move c4)
     let _ = update_state(mut s, .VimKey { ch: 121u32, ctrl: false, cmd: false }, move c5)
@@ -58,9 +60,10 @@ test "sad: pure reducer rejects empty reply, reply with no open thread, and unkn
     let c2 = update_state(mut s, .OpenThread { idx: 0u64 }, move c1)
     let c3 = update_state(mut s, .ReplyBodyChanged { text: "   \n  " }, move c2)
     let c4 = update_state(mut s, .SubmitReply, move c3)
-    assert s.error_banner.contains("Reply body cannot be empty")
+    assert s.error_banner.contains("Write a reply")
     assert s.pending_effects.is_empty()
 
+    s.vim.enabled = true
     // Unknown ex-command reports clear error without trapping
     let c5 = update_state(mut s, .VimCommandChanged { text: "boguscmd arg" }, move c4)
     let _ = update_state(mut s, .SubmitVimCommand, move c5)
@@ -84,7 +87,63 @@ test "bad: pure reducer safely ignores out-of-bounds indices and empty workspace
     let c5 = update_state(mut empty, .SelectPost { idx: 999u64 }, move c4)
     let c6 = update_state(mut empty, .OpenThread { idx: 999u64 }, move c5)
     let c7 = update_state(mut empty, .ToggleReaction { post_idx: 999u64, key: "like" }, move c6)
-    let c8 = update_state(mut empty, .DeletePost { post_idx: 999u64 }, move c7)
+    let c8 = update_state(mut empty, .AskDeletePost { post_idx: 999u64 }, move c7)
     let _ = update_state(mut empty, .SelectSearchHit { idx: 999u64 }, move c8)
     assert empty.drawer == .Closed && empty.pending_effects.is_empty()
+}
+
+test "happy: Vim motions start off, and SetVimMotions enables them and queues one save" {
+    let s = make_offline_state()
+    assert !s.vim.enabled && !s.settings().vim_motions
+
+    let c1 = update_state(mut s, .SetVimMotions { on: true }, ui.Cmds.new<Msg>())
+    assert s.vim.enabled && s.settings().vim_motions
+    assert s.pending_effects == [BackendEffect.SaveSettings]
+
+    // Setting the same value again does not queue another write
+    let c2 = update_state(mut s, .SetVimMotions { on: true }, move c1)
+    assert s.pending_effects.len() == 1u64
+
+    let _ = update_state(mut s, .VimKey { ch: 106u32, ctrl: false, cmd: false }, move c2)
+    assert s.selected_post == 1u64
+}
+
+test "sad: with Vim motions off, motion keys and ex-commands do nothing but Escape still closes" {
+    let s = make_offline_state()
+    let cmds = ui.Cmds.new<Msg>()
+    for ch in [106u32, 71u32, 58u32, 110u32, 47u32, 13u32] {
+        cmds = update_state(mut s, .VimKey { ch, ctrl: false, cmd: false }, move cmds)
+    }
+    assert s.selected_post == 0u64 && s.vim.mode == .Normal
+    assert !s.composer_open && s.modal == .None && s.drawer == .Closed
+
+    let c1 = update_state(mut s, .VimCommandChanged { text: "dm maya" }, move cmds)
+    let c2 = update_state(mut s, .SubmitVimCommand, move c1)
+    assert s.view == .Teams && s.drawer == .Closed
+
+    let c3 = update_state(mut s, .OpenThread { idx: 0u64 }, move c2)
+    let _ = update_state(mut s, .VimKey { ch: 27u32, ctrl: false, cmd: false }, move c3)
+    assert s.drawer == .Closed
+}
+
+test "bad: turning Vim off mid-chord clears it, and load or save failures surface without losing the choice" {
+    let s = make_offline_state()
+    s.vim.enabled = true
+    let c1 = update_state(mut s, .VimKey { ch: 51u32, ctrl: false, cmd: false }, ui.Cmds.new<Msg>())
+    let c2 = update_state(mut s, .VimKey { ch: 103u32, ctrl: false, cmd: false }, move c1)
+    assert s.vim.pending_display() == "3g"
+    let c3 = update_state(mut s, .SetVimMotions { on: false }, move c2)
+    assert s.vim.pending_display().is_empty() && s.vim.mode == .Normal
+
+    let _ = update_state(mut s, .SetVimMotions { on: true }, move c3)
+    provide { std.sys.Host } { s.flush_settings_effects(.None) }
+    assert s.pending_effects.is_empty()
+    assert s.error_banner.contains("Couldn't save")
+    assert s.vim.enabled
+
+    s.apply_settings(bloodyteams.settings.LoadedSettings {
+        settings: bloodyteams.settings.Settings {}
+        warning: .Some("Your settings file is damaged")
+    })
+    assert !s.vim.enabled && s.error_banner.contains("damaged")
 }

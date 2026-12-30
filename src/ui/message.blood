@@ -1,0 +1,98 @@
+/// Message text with emotes drawn inline as images. The Linux text renderer has no color emoji,
+/// so supported emotes are placed between words here instead of being left to the font.
+namespace bloodyteams.ui
+
+/// Side of an emote inside message text, in points.
+pub const INLINE_EMOTE_PT: f32 = 20.0
+
+/// Breaks pieces into lines no wider than `max_w`, given a text measurer. A word wider than a
+/// whole line gets a line of its own.
+pub fn wrap_message(pieces: Vec<bloodyteams.model.TextPiece>, max_w: f32, measure: |str| -> f32) -> Vec<Vec<bloodyteams.model.TextPiece>> {
+    let lines: Vec<Vec<bloodyteams.model.TextPiece>> = []
+    let line: Vec<bloodyteams.model.TextPiece> = []
+    let run = ""
+    let used: f32 = 0.0
+    let space = measure(" ")
+
+    for piece in pieces {
+        match piece {
+            .Emote { idx } => {
+                if used > 0.0 && used + INLINE_EMOTE_PT > max_w {
+                    if !run.is_empty() { line.push(.Text { text: std.mem.take(mut run) }) }
+                    lines.push(std.mem.take(mut line))
+                    used = 0.0
+                }
+                if !run.is_empty() { line.push(.Text { text: std.mem.take(mut run) }) }
+                line.push(.Emote { idx })
+                used += INLINE_EMOTE_PT
+            }
+            .Text { text } => {
+                let paragraphs = text.split("\n")
+                for pi in 0..paragraphs.len() {
+                    if pi > 0 {
+                        if !run.is_empty() { line.push(.Text { text: std.mem.take(mut run) }) }
+                        lines.push(std.mem.take(mut line))
+                        used = 0.0
+                    }
+                    let words = paragraphs[pi].split(" ")
+                    for wi in 0..words.len() {
+                        if wi > 0 && used > 0.0 {
+                            run.push(" ")
+                            used += space
+                        }
+                        if words[wi].is_empty() { continue }
+                        let w = measure(words[wi])
+                        if used > 0.0 && used + w > max_w {
+                            if !run.trim().is_empty() { line.push(.Text { text: run.clone() }) }
+                            run = ""
+                            lines.push(std.mem.take(mut line))
+                            used = 0.0
+                        }
+                        run.push(words[wi])
+                        used += w
+                    }
+                }
+            }
+        }
+    }
+    if !run.is_empty() { line.push(.Text { text: move run }) }
+    if !line.is_empty() { lines.push(move line) }
+    lines
+}
+
+/// Draws message text, wrapped to `max_w`.
+priv fn draw_message(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, text: str, max_w: f32) {
+    let pieces = bloodyteams.model.split_emotes(s.emotes, text)
+    let has_emote = for p in pieces {
+        if p is .Emote { .. } { break true }
+    } else { false }
+    if !has_emote {
+        v.text_box(key, text, .Fill, .Hug, st.body)
+        return
+    }
+    let face = font(BODY_PT, ui.FACE_REGULAR)
+    let lines = wrap_message(pieces, max_w) { w => v.measure_text(w, face) }
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        for li in 0..lines.len() {
+            v.row("line-$li", ui.Box { w: .Fill, h: .Hug, min_h: 22.0, align: .Center }) { mut v =>
+                for pi in 0..lines[li].len() {
+                    match lines[li][pi] {
+                        .Text { text } => v.text("run-$pi", text, st.body)
+                        .Emote { idx } => draw_emote(s, st, mut v, "emote-$pi", idx, INLINE_EMOTE_PT)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws one emote image, or its name if the artwork couldn't be loaded.
+priv fn draw_emote(s: AppState, st: UiStyles, mut v: ui.View<Msg>, key: str, idx: u64, size: f32) {
+    let image = s.art.emote(idx)
+    if image.is_none() {
+        v.text(key, s.emotes[idx].name, st.small)
+        return
+    }
+    v.image(key, ui.Size { w: size, h: size }, image)
+    v.describe_image(s.emotes[idx].name)
+}

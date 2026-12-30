@@ -1,0 +1,338 @@
+/// Large-company mock workspace: dozens of departments, hundreds of channels, a staff directory,
+/// and a busy chat list. The same data comes out on every run.
+namespace bloodyteams.mock
+
+/// Subject area of a team, which decides what its posts are about.
+@derive(Copy, Eq, Show)
+priv enum Topic { Engineering, Operations, Sales, People, Finance, Legal, Design, Support }
+
+/// Small repeatable number generator, so the workspace never changes between runs.
+struct Pick { state: u64 }
+
+priv fn Pick.next(mut p: Pick, below: u64) -> u64 {
+    p.state = (p.state * 1103515245u64 + 12345u64) % 2147483648u64
+    if below == 0u64 { 0u64 } else { (p.state / 65536u64) % below }
+}
+
+priv fn Pick.of(mut p: Pick, list: Vec<str>) -> str { list[p.next(list.len())].clone() }
+
+/// `name | what it's for | channels`. A channel ending in `*` is private, and in `~` shared with
+/// another organization.
+priv fn team_table() -> Vec<(Topic, str)> {
+    [
+        (.Engineering, "Platform Engineering|Shared services every product runs on|announcements,architecture,api-gateway,build-and-ci,code-review,databases,observability,service-mesh,tech-debt,on-call*"),
+        (.Engineering, "Cloud Infrastructure|Regions, networking and capacity|announcements,capacity-planning,cost-optimisation,kubernetes,networking,region-eu,region-us,region-apac,terraform,vendor-escalations~"),
+        (.Engineering, "Mobile Apps|iOS and Android|announcements,android,ios,app-store-releases,crash-reports,accessibility,beta-feedback,design-sync"),
+        (.Engineering, "Web Platform|Customer portal and component library|announcements,component-library,customer-portal,performance,experiments,browser-support,localisation"),
+        (.Engineering, "Data and Analytics|Warehouse, pipelines and dashboards|announcements,data-quality,pipelines,warehouse,dashboards,ad-hoc-requests,governance*"),
+        (.Engineering, "Machine Learning|Models, evaluation and serving|announcements,datasets,evaluation,model-serving,reading-group,forecasting,gpu-scheduling"),
+        (.Engineering, "Identity and Access|Sign-in, roles and directory|announcements,single-sign-on,access-reviews*,directory-sync,passkeys,service-accounts"),
+        (.Engineering, "Payments|Checkout, billing and settlement|announcements,checkout,billing,fraud-signals*,settlement,card-schemes~,refunds,pci-scope*"),
+        (.Engineering, "Quality Engineering|Test strategy and release confidence|announcements,automation,flaky-tests,release-sign-off,performance-testing,test-environments"),
+        (.Engineering, "Site Reliability|Uptime for everything customers touch|announcements,incidents,post-incident-reviews,change-calendar,error-budgets,runbooks,war-room*"),
+        (.Engineering, "Developer Experience|Tools that make engineers faster|announcements,ide-support,internal-docs,local-environments,tooling-requests,onboarding"),
+        (.Engineering, "Integrations|Connectors for partners and customers|announcements,erp-connectors,webhooks,partner-sandbox~,versioning,sample-apps"),
+        (.Support, "IT Service Desk|Help with laptops, accounts and software|announcements,hardware-requests,software-requests,meeting-rooms,vpn-and-network,printers,known-issues,leavers-and-joiners*"),
+        (.Support, "Customer Support EMEA|Frontline support for Europe, Middle East and Africa|announcements,escalations,shift-handover,knowledge-base,vip-customers*,german-desk,french-desk,nordics-desk"),
+        (.Support, "Customer Support Americas|Frontline support for North and South America|announcements,escalations,shift-handover,knowledge-base,vip-customers*,spanish-desk,portuguese-desk"),
+        (.Support, "Customer Support APAC|Frontline support for Asia Pacific|announcements,escalations,shift-handover,knowledge-base,japan-desk,australia-desk,singapore-desk"),
+        (.Support, "Customer Success|Adoption, renewals and health|announcements,health-scores,renewals*,onboarding-plans,customer-stories,executive-reviews"),
+        (.Sales, "Sales EMEA|Pipeline and deals in Europe, Middle East and Africa|announcements,pipeline-review,dach,france,nordics,uk-and-ireland,middle-east,deal-desk*,wins"),
+        (.Sales, "Sales North America|Pipeline and deals in the US and Canada|announcements,pipeline-review,east,central,west,canada,public-sector*,deal-desk*,wins"),
+        (.Sales, "Sales APAC|Pipeline and deals in Asia Pacific|announcements,pipeline-review,anz,japan,southeast-asia,india,deal-desk*,wins"),
+        (.Sales, "Channel Partners|Resellers and system integrators|announcements,partner-onboarding,co-selling~,certification,marketplace~,incentives*"),
+        (.Sales, "Sales Operations|Forecasting, territories and tools|announcements,crm-help,forecasting*,territories*,quoting,enablement"),
+        (.Sales, "Product Marketing|Positioning, launches and research|announcements,launch-calendar,competitive-intel*,messaging,analyst-relations,case-studies"),
+        (.Sales, "Brand and Communications|Brand, press and internal news|announcements,press*,social-media,brand-assets,internal-news,website,crisis-comms*"),
+        (.Sales, "Events and Webinars|Conferences, roadshows and online events|announcements,annual-conference,webinars,booth-logistics,speakers,sponsors~"),
+        (.Design, "Product Design|Interaction, visual and content design|announcements,critique,design-system,content-design,prototypes,icons-and-illustration,accessibility"),
+        (.Design, "User Research|Studies, panels and insights|announcements,study-requests,participant-panel*,insights,survey-review,usability-labs"),
+        (.Design, "Product Management|Roadmap and discovery|announcements,roadmap,discovery,feature-requests,release-notes,okrs,pricing*"),
+        (.Finance, "Finance|Planning, reporting and close|announcements,month-end-close*,budgeting,expenses,forecasting*,audit-prep*,tax*"),
+        (.Finance, "Procurement|Suppliers, contracts and purchasing|announcements,purchase-requests,supplier-onboarding,software-renewals,framework-agreements,sustainability"),
+        (.Finance, "Investor Relations|Results and shareholder updates|announcements,earnings-prep*,shareholder-questions*,annual-report*"),
+        (.Legal, "Legal|Contracts, privacy and advice|announcements,contract-review,privacy-questions,intellectual-property*,litigation*,templates,outside-counsel~"),
+        (.Legal, "Risk and Compliance|Policies, audits and controls|announcements,policy-updates,iso-27001,soc-2,third-party-risk,training,whistleblowing*"),
+        (.Legal, "Information Security|Protecting people and data|announcements,phishing-reports,vulnerability-management,security-reviews,threat-intel*,incident-response*,awareness"),
+        (.People, "People and Culture|HR, benefits and wellbeing|announcements,benefits,wellbeing,performance-cycle,employee-relations*,policies,ask-hr"),
+        (.People, "Talent Acquisition|Hiring across the company|announcements,open-roles,interview-scheduling,referrals,offers*,early-careers,employer-brand"),
+        (.People, "Learning and Development|Courses, mentoring and leadership|announcements,course-catalogue,mentoring,leadership-programme,language-classes,book-club"),
+        (.Operations, "Facilities and Workplace|Offices, desks and travel|announcements,office-london,office-berlin,office-new-york,office-singapore,desk-booking,catering,travel"),
+        (.Operations, "Supply Chain|Planning, logistics and warehouses|announcements,demand-planning,logistics~,warehouse-rotterdam,warehouse-memphis,customs,returns,carriers~"),
+        (.Operations, "Manufacturing|Plants, quality and maintenance|announcements,plant-gdansk,plant-monterrey,quality-control,maintenance,safety,shift-planning"),
+        (.Operations, "Programme Office|Cross-company programmes|announcements,status-reports,risks-and-issues,steering-committee*,erp-migration,office-move,change-management"),
+        (.People, "All Company|News and conversation for everyone|announcements,town-hall,new-joiners,celebrations,pets,running-club,cooking,photography,lost-and-found"),
+    ]
+}
+
+/// `subject | body | first reply | second reply`. `{n}`, `{day}` and `{region}` are filled in.
+priv fn post_table(topic: Topic) -> Vec<str> {
+    match topic {
+        .Engineering => [
+            "Rollout paused at {n}%|Error rates went up slightly in {region}, so the rollout is on hold while we compare traces. **No customer impact** so far.|I can see the same spike in the gateway logs.|Found it: a stale config flag. Fix is in review.",
+            "Maintenance window on {day}|We're upgrading the primary database cluster in {region}. Expect about {n} seconds of read-only mode.|Does this affect the reporting replicas?|No, replicas stay up the whole time.",
+            "Proposal: retire the old client library|Only {n} services still use it. I'd like to remove it by the end of the quarter. Objections welcome in this thread.|Billing still needs it for one job. We can move that this sprint.|Great, I'll add it to the tracker.",
+            "Build times are down {n}%|Caching the dependency layer paid off. Thanks to everyone who tested the branch 🚀|This is huge, my feedback loop is so much shorter.|Can we do the same for the mobile builds?",
+            "Review needed: retry policy change|This caps retries at three with jitter. Please have a look before {day}.|Looks good. Can you add a test for the timeout case?|Added, thanks!",
+            "Flaky test quarantine list|{n} tests are unstable this week. Owners are tagged in the sheet.|Mine is fixed, it was a clock issue.|",
+            "|Has anyone seen certificate warnings from the staging environment in {region}?|Yes, it expired this morning. Renewal is running.|All green again 👍",
+            "Decision: we're going with event sourcing for orders|Notes from the design review are in the wiki. Short version: audit history matters more than write simplicity here.|Happy with this. Who owns the migration plan?|I'll draft it by {day}.",
+        ]
+        .Operations => [
+            "Delivery schedule for {region}|Carrier capacity is tight this week. {n} pallets move to {day}.|Is the customer aware?|Yes, they confirmed this morning.",
+            "Planned works on {day}|Power will be off on the second floor from 07:00 to 09:00. Please shut down equipment the evening before.|Will the server room be affected?|No, it's on a separate circuit.",
+            "Weekly status: {n} items closed|Two risks are still open, both around supplier lead times. Details are in the status report.|I'll chase the supplier today.|",
+            "Safety walk results|{n} findings, none critical. Blocked fire exit near bay 4 was cleared straight away.|Thanks for the quick turnaround.|Let's add bay 4 to the weekly check.",
+            "|The lift in the {region} office is out of service until {day}. Please use the goods lift for deliveries.|Is there step-free access meanwhile?|Yes, reception can let you through the side entrance.",
+            "New booking system goes live on {day}|Old bookings carry over. You don't need to do anything unless you see a mismatch.|Mine shows the wrong floor.|Fixed, please refresh.",
+        ]
+        .Sales => [
+            "Closed: {n}-seat deal in {region} 🎉|Eight months in the making. Big thanks to the solution engineers and the deal desk.|Congratulations! What tipped it?|The pilot results, and support answering at 6 in the morning.",
+            "Pipeline review moves to {day}|Please update your close dates beforehand. We'll focus on the top {n} opportunities.|Mine are up to date.|",
+            "Updated pitch deck|The new version has the {region} customer story and refreshed numbers on slide 9.|Can we get this in German?|Translation lands on {day}.",
+            "Need a reference customer|A prospect in {region} wants to talk to someone in manufacturing with more than {n} sites.|I know just the one. Will introduce you.|Thank you, that's perfect.",
+            "|Heads up: discounts above {n}% now need approval from the deal desk before the quote goes out.|Does that include renewals?|Only new business for now.",
+            "Launch checklist for {day}|Press release, landing page and sales one-pager are final. Social posts go out at 10:00.|The landing page looks great.|One typo in the footer, fixing it now.",
+        ]
+        .People => [
+            "Please welcome our {n} new joiners 👋|They start in {region} on {day}. Say hello if you see an unfamiliar face.|Welcome everyone!|Excited to be here, thank you!",
+            "Benefits enrolment closes on {day}|Check your choices even if nothing changed. The guide covers the most common questions.|Can I change my dental plan afterwards?|Only after a life event, so it's worth checking now.",
+            "Town hall recording|Questions we didn't get to are answered in the document. {n} of you joined live, a new record.|Loved the customer segment.|",
+            "Mentoring programme: {n} places left|Pairs meet for an hour a month. No experience needed to be a mentor.|Signed up!|Me too, it was great last year.",
+            "|Volunteers needed for the {region} food bank on {day}. The company matches your hours.|Count me in ❤️|Bringing two colleagues.",
+            "Interview training|If you interview candidates, please finish the refresher by {day}. It takes about {n} minutes.|Done. The section on note-taking was useful.|",
+        ]
+        .Finance => [
+            "Month-end timeline|Journals are due on {day} at noon. {n} accruals are still missing an owner.|Mine is in.|Three left, I'll message the owners.",
+            "Expense policy update|The daily meal limit in {region} goes up from next month. Receipts are still needed above {n} euros.|Does this apply to contractors?|No, only employees.",
+            "Budget reviews start on {day}|Please have your headcount plan ready. The template is the same as last year.|Do we include open roles?|Yes, with the expected start date.",
+            "Supplier renewal: {n}% increase|We're negotiating. If you use this tool, tell me which features you couldn't live without.|Only the reporting module, for us.|That helps, thank you.",
+            "|The purchasing system will be slow on {day} because of the year-end archive.|Thanks for the warning.|",
+        ]
+        .Legal => [
+            "Policy update takes effect on {day}|The main change is a shorter retention period for customer logs in {region}.|Do we need to change the export job?|Yes, I'll open a ticket for the data team.",
+            "Audit evidence request|{n} controls still need screenshots. Owners are listed in the tracker.|Uploaded mine.|Thank you. Two left.",
+            "Phishing test results|{n}% reported the message, up from last quarter. Nice work.|I nearly fell for it, it was very convincing.|That's the point 😅",
+            "Contract template refresh|Please use the new version from {day}. The liability clause changed.|What about contracts already in review?|Finish those on the old template.",
+            "|Reminder: don't share customer data in chats with external guests. Ask here if you're unsure.|Is a customer name fine on its own?|Yes, but not together with contact details.",
+        ]
+        .Design => [
+            "Critique on {day}|Bring work in progress. We have {n} slots and the roughest sketches get the best feedback.|I'll bring the settings flow.|I'd like ten minutes for the new empty states.",
+            "What we heard from {n} interviews|People in {region} don't trust the total until they see how it's made up. Full notes are in the insights board.|This matches the support tickets.|Let's test a breakdown next to the total.",
+            "Component update: date picker|Keyboard support is complete and it now follows the regional week start.|Thank you! This was our top accessibility issue.|",
+            "Roadmap change|Bulk editing moves up, and the export redesign moves to next quarter. The reasoning is in the document.|Sales will be happy with this one.|I'll update the release notes draft.",
+            "|Which of these two labels is clearer, *Remove access* or *Revoke*? We have {n} votes so far.|Remove access, by far.|Same here.",
+        ]
+        .Support => [
+            "Known issue: sign-in loop in {region}|{n} tickets so far. Clearing cookies helps while engineering works on a fix.|I've added it to the knowledge base.|Fix is out, please reopen if you still see it.",
+            "Shift handover|{n} open tickets, one urgent. The customer expects a call before 14:00.|I'll take the urgent one.|Called them, all sorted.",
+            "New macro for refunds|It asks for the order number up front, which saves a round trip.|This will save us so much time 🙌|",
+            "Laptop refresh starts on {day}|We're replacing {n} devices in {region}. You'll get a message with a pick-up slot.|Can I keep my old charger?|Yes, please do.",
+            "|The VPN will drop briefly on {day} at 06:00 while we switch providers.|Is there anything to install?|No, it reconnects by itself.",
+            "Escalation: slow exports|A large customer in {region} waits up to {n} minutes for a report. Logs are attached to the ticket.|Looking into it with the data team.|It was a missing index. Down to seconds now.",
+        ]
+    }
+}
+
+priv fn first_names() -> Vec<str> { ["Amara", "Jonas", "Priya", "Mateo", "Ingrid", "Kenji", "Fatima", "Lukas", "Chloe", "Tomasz", "Aisha", "Henrik", "Mei", "Rafael", "Noor", "Oliver", "Zofia", "Samuel", "Leila", "Viktor", "Hannah", "Diego", "Yuki", "Emeka", "Clara", "Arjun", "Freya", "Marco", "Nadia", "Theo"] }
+priv fn last_names() -> Vec<str> { ["Okafor", "Lindqvist", "Raman", "Alvarez", "Haugen", "Tanaka", "Rahimi", "Weber", "Dubois", "Kowalski", "Bello", "Nilsen", "Chen", "Moreira", "Haddad", "Bennett", "Nowak", "Osei", "Farahani", "Petrov", "Schmidt", "Castillo", "Sato", "Eze"] }
+
+/// Chats on top of the three from `seeded`, four in five of them one-on-one.
+pub const ENTERPRISE_CHATS: u64 = 90u64
+
+/// Colleagues in the directory, on top of the five from `seeded`.
+pub const ENTERPRISE_STAFF: u64 = 140u64
+
+priv fn add_staff(mut db: MockTeamsDb) {
+    let titles: Vec<str> = ["Software Engineer", "Account Executive", "Support Specialist", "Product Designer", "Financial Analyst", "HR Partner", "Project Manager", "Data Analyst", "Legal Counsel", "Operations Lead", "Engineering Manager", "Security Analyst"]
+    let presence: Vec<bloodyteams.model.PresenceStatus> = [.Available, .Available, .Busy, .Away, .Available, .DoNotDisturb, .Offline, .BeRightBack]
+    let firsts = first_names()
+    let lasts = last_names()
+    for i in 0..ENTERPRISE_STAFF {
+        // Stepping through both lists at different rates keeps every full name unique
+        let first = firsts[i % firsts.len()]
+        let last = lasts[(i + i / firsts.len()) % lasts.len()]
+        db.users.push(bloodyteams.model.UserProfile {
+            id: "u-staff-$i"
+            display_name: "$first $last"
+            mail: std.text.ascii_lower_str("$first.$last@crimsonlabs.dev")
+            title: titles[i % titles.len()].clone()
+            presence: presence[(i * 5u64 + 3u64) % presence.len()]
+        })
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10u64 { "0$n" } else { "$n" } }
+
+/// A time `back` working slots before the workspace's "now", newest at 0.
+priv fn time_before(back: u64, minute: u64) -> str {
+    let day = 30u64 - std.num.min<u64>(back / 2u64, 28u64)
+    let hour = if back % 2u64 == 0u64 { 13u64 } else { 9u64 }
+    "2026-12-${two(day)}T${two(hour)}:${two(minute % 60u64)}:00Z"
+}
+
+priv fn fill(text: str, mut pick: Pick) -> str {
+    let days: Vec<str> = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+    let regions: Vec<str> = ["London", "Berlin", "New York", "Singapore", "Madrid", "Toronto", "Warsaw", "Sydney"]
+    text.replace("{n}", "${pick.next(38u64) + 4u64}").replace("{day}", pick.of(days)).replace("{region}", pick.of(regions))
+}
+
+priv fn random_reactions(users: Vec<bloodyteams.model.UserProfile>, mut pick: Pick) -> Vec<bloodyteams.model.Reaction> {
+    let keys: Vec<str> = ["like", "heart", "celebrate", "rocket", "laugh", "clap", "eyes"]
+    let out: Vec<bloodyteams.model.Reaction> = []
+    let start = pick.next(keys.len())
+    for k in 0..pick.next(4u64) {
+        let who: Vec<str> = []
+        let from = pick.next(users.len())
+        for j in 0..(pick.next(9u64) + 1u64) { who.push(users[(from + j) % users.len()].id.clone()) }
+        out.push(bloodyteams.model.Reaction {
+            key: keys[(start + k) % keys.len()].clone()
+            count: who.len()
+            reacted_by_me: who.contains("u-alex")
+            users: move who
+        })
+    }
+    out
+}
+
+priv fn add_posts(mut db: MockTeamsDb, topic: Topic, team_id: str, channel_id: str, crew: u64, mut pick: Pick) {
+    let table = post_table(topic)
+    let count = std.num.min<u64>(3u64 + pick.next(4u64), table.len())
+    let start = pick.next(table.len())
+    let n = db.users.len()
+    for i in 0..count {
+        let parts = table[(start + i) % table.len()].split("|")
+        // Oldest first, like the rest of the mock's storage
+        let back = (count - 1u64 - i) * (2u64 + pick.next(3u64))
+        // Each team has about twelve regulars
+        let author = db.users[(crew + pick.next(12u64)) % n].clone()
+        db.next_id += 1
+        let post_id = "${db.next_id}"
+        let body = fill(parts[1], mut pick)
+        let minute = pick.next(30u64)
+        let replies: Vec<bloodyteams.model.Reply> = []
+        for r in 2..parts.len() {
+            if parts[r].is_empty() || pick.next(5u64) == 0u64 { continue }
+            let who = db.users[(crew + pick.next(12u64)) % n].clone()
+            db.next_id += 1
+            let text = fill(parts[r], mut pick)
+            replies.push(bloodyteams.model.Reply {
+                id: "${db.next_id}"
+                post_id: post_id.clone()
+                channel_id: channel_id.clone()
+                sender_id: who.id
+                sender_name: who.display_name
+                created_at: time_before(back, minute + r * 9u64)
+                body_html: bloodyteams.model.markdown_to_teams_html(text)
+                body_text: text
+            })
+        }
+        let html = bloodyteams.model.markdown_to_teams_html(body)
+        db.posts.push(bloodyteams.model.Post {
+            id: move post_id
+            team_id: team_id.clone()
+            channel_id: channel_id.clone()
+            subject: fill(parts[0], mut pick)
+            sender_id: author.id
+            sender_name: author.display_name
+            created_at: time_before(back, minute)
+            importance: match pick.next(14u64) { 0u64 => .Urgent, 1u64 | 2u64 => .High, _ => .Normal }
+            body_text: bloodyteams.model.html_to_plain(html)
+            body_html: html
+            reactions: random_reactions(db.users, mut pick)
+            attachments: []
+            reply_count: replies.len()
+            replies: move replies
+        })
+    }
+}
+
+priv fn add_teams(mut db: MockTeamsDb, mut pick: Pick) {
+    let table = team_table()
+    for ti in 0..table.len() {
+        let (topic, line) = table[ti]
+        let parts = line.split("|")
+        let team_id = "team-ent-$ti"
+        db.teams.push(bloodyteams.model.Team {
+            id: team_id.clone()
+            display_name: parts[0].clone()
+            description: parts[1].clone()
+            initials: bloodyteams.model.compute_initials(parts[0])
+            position: db.teams.len()
+        })
+        for raw in parts[2].split(",") {
+            let kind: bloodyteams.model.ChannelKind = if raw.ends_with("*") { .Private } else if raw.ends_with("~") { .Shared } else { .Standard }
+            let name = raw.replace("*", "").replace("~", "")
+            let channel_id = "19:ent-$ti-$name@thread.tacv2"
+            db.channels.push(bloodyteams.model.Channel {
+                id: channel_id.clone()
+                team_id: team_id.clone()
+                display_name: if name == "announcements" { "General" } else { name.clone() }
+                description: if name == "announcements" { "News for ${parts[0]}" } else { "" }
+                kind: kind
+                is_general: name == "announcements"
+            })
+            add_posts(mut db, topic, team_id, channel_id, ti * 7u64, mut pick)
+        }
+    }
+}
+
+priv fn add_chats(mut db: MockTeamsDb, mut pick: Pick) {
+    let lines: Vec<str> = [
+        "Do you have ten minutes this afternoon?", "Thanks, that answers it 👍", "I've left comments on the draft.",
+        "Running five minutes late, sorry!", "Can you add me to the invite?", "The numbers look right to me now.",
+        "Great job in the review today 🎉", "Is the document final?", "Lunch at 12:30?", "I'll check and get back to you.",
+        "Could you share the link again?", "Approved, go ahead.",
+        "How was the holiday?", "I'm on the train, call you in an hour.", "The client asked for a second demo.",
+        "Who's taking notes today?", "Fixed it, please try again.", "That's a much better idea.",
+        "Can we push this to next week?", "Just sent you the slides.", "Haha, true 😂", "Let's keep it simple for now.",
+        "Do we have budget for that?", "I can cover your shift on Friday.", "The test results are in, all green ✅",
+        "Which room are we in?", "Have a great weekend!", "Could you double-check the totals?",
+    ]
+    let groups: Vec<str> = ["Leadership sync", "Berlin office lunch", "Migration war room", "Conference 2027", "On-call swap", "Budget owners", "Book club", "Design crit", "Warehouse go-live", "Hackathon team", "New hires 2027", "Office move", "Security champions", "Quarterly planning", "Running club", "Launch crew", "EMEA leads", "Release train"]
+    let me = bloodyteams.model.ChatMember { id: db.me.id.clone(), display_name: db.me.display_name.clone() }
+    for i in 0..ENTERPRISE_CHATS {
+        let group = i % 5u64 == 2u64
+        let recency = i / 4u64
+        let members: Vec<bloodyteams.model.ChatMember> = [me.clone()]
+        for j in 0..(if group { 3u64 + pick.next(6u64) } else { 1u64 }) {
+            // A different person for every one-on-one chat
+            let who = db.users[5u64 + (i + j * 9u64) % ENTERPRISE_STAFF]
+            members.push(bloodyteams.model.ChatMember { id: who.id.clone(), display_name: who.display_name.clone() })
+        }
+        let messages: Vec<bloodyteams.model.ChatMessage> = []
+        let count = 4u64 + pick.next(14u64)
+        let start = pick.next(lines.len())
+        for k in 0..count {
+            let from = members[pick.next(members.len())].clone()
+            db.next_id += 1
+            let sent = msg("${db.next_id}", from.id, from.display_name, time_before(recency + 1u64 + (count - 1u64 - k) / 4u64, (k % 4u64) * 13u64 + pick.next(9u64)), lines[(start + k) % lines.len()])
+            if pick.next(6u64) == 0u64 { sent.reactions = [bloodyteams.model.Reaction { key: "like", count: 1u64, reacted_by_me: false, users: [members[1].id.clone()] }] }
+            messages.push(move sent)
+        }
+        let last_at = messages[count - 1u64].created_at.clone()
+        let topic = if group { groups[(i / 5u64) % groups.len()].clone() } else { "" }
+        let id = if group { "19:group-$i@thread.v2" } else { "19:u-alex_${members[1].id}@unq.gbl.spaces" }
+        db.chats.push(bloodyteams.model.Chat {
+            id: move id
+            topic: move topic
+            is_group: group
+            members: move members
+            // A handful are unread
+            last_read_at: if i % 7u64 == 1u64 { "2026-12-01T08:00:00Z" } else { last_at }
+            messages: move messages
+        })
+    }
+}
+
+/// The small `seeded` workspace grown to the size of a large company: 45 teams, over 300 channels,
+/// about 145 people who answer your messages, and a long chat list.
+pub fn MockTeamsDb.enterprise() -> MockTeamsDb {
+    let db = MockTeamsDb.seeded()
+    db.live_people = true
+    let pick = Pick { state: 20261230u64 }
+    add_staff(mut db)
+    add_teams(mut db, mut pick)
+    add_chats(mut db, mut pick)
+    db
+}

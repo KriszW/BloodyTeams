@@ -18,6 +18,20 @@ pub enum ApiError {
     Validation { detail: str }
 }
 
+/// Says what went wrong in plain words, for showing to the user.
+pub fn ApiError.explain(e: ApiError) -> str {
+    match e {
+        .Unauthorized => "Your sign-in has expired (401)."
+        .Forbidden => "You don't have permission to do that (403)."
+        .NotFound { .. } => "It no longer exists, or you can't see it (404)."
+        .RateLimited { retry_after_secs } => "Teams is busy. Wait $retry_after_secs seconds, then try again (429)."
+        .ServerError { status, .. } => "Teams had a problem ($status)."
+        .Network { .. } => "Teams can't be reached. Check your connection."
+        .Decode { .. } => "Teams sent a reply that BloodyTeams couldn't read."
+        .Validation { detail } => "Teams wouldn't accept it: $detail."
+    }
+}
+
 /// Converts a `pkg/http` `ClientError` into a typed `ApiError`.
 pub fn map_client_error(err: http.ClientError) -> ApiError {
     let msg = "$err"
@@ -187,12 +201,141 @@ pub struct ForceAvailabilityPayload {
     pub availability: str
 }
 
+@derive(std.Json)
+pub struct GraphChatMemberDto {
+    @std.Json(rename: "userId") pub user_id: Option<str> = .None
+    @std.Json(rename: "displayName") pub display_name: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GraphChatPreviewDto {
+    pub id: str = ""
+    @std.Json(rename: "createdDateTime") pub created_date_time: str = ""
+    @std.Json(rename: "isDeleted") pub is_deleted: bool = false
+    pub from: Option<GraphFromDto> = .None
+    pub body: Option<GraphBodyDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphChatViewpointDto {
+    @std.Json(rename: "isHidden") pub is_hidden: bool = false
+    @std.Json(rename: "lastMessageReadDateTime") pub last_read: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GraphChatDto {
+    pub id: str
+    pub topic: Option<str> = .None
+    /// `oneOnOne`, `group`, or `meeting`.
+    @std.Json(rename: "chatType") pub chat_type: str = "oneOnOne"
+    pub members: Vec<GraphChatMemberDto> = []
+    @std.Json(rename: "lastMessagePreview") pub last_message: Option<GraphChatPreviewDto> = .None
+    pub viewpoint: Option<GraphChatViewpointDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphChatsListDto {
+    /// Where the next page is, when there is one.
+    @std.Json(rename: "@odata.nextLink", omit_empty: true) pub next_link: Option<str> = .None
+    pub value: Vec<GraphChatDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphChatMessageDto {
+    pub id: str
+    /// `message` for something a person wrote; anything else is a system event.
+    @std.Json(rename: "messageType") pub message_type: str = "message"
+    @std.Json(rename: "createdDateTime") pub created_date_time: str = ""
+    @std.Json(rename: "lastEditedDateTime") pub last_edited_date_time: Option<str> = .None
+    @std.Json(rename: "deletedDateTime") pub deleted_date_time: Option<str> = .None
+    pub from: Option<GraphFromDto> = .None
+    pub body: Option<GraphBodyDto> = .None
+    pub reactions: Vec<GraphReactionDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphChatMessagesListDto {
+    pub value: Vec<GraphChatMessageDto> = []
+}
+
+@derive(std.Json)
+pub struct ChatMemberBindDto {
+    @std.Json(rename: "@odata.type") pub odata_type: str = "#microsoft.graph.aadUserConversationMember"
+    pub roles: Vec<str> = []
+    @std.Json(rename: "user@odata.bind") pub user_bind: str = ""
+}
+
+@derive(std.Json)
+pub struct CreateChatPayload {
+    @std.Json(rename: "chatType") pub chat_type: str = "oneOnOne"
+    pub members: Vec<ChatMemberBindDto> = []
+}
+
 // --- DTO -> Domain conversion helpers ---
+
+/// Sender (id, name) of a message. Bots and system events have no user.
+priv fn sender_of(from: Option<GraphFromDto>) -> (str, str) {
+    match from {
+        .Some(f) => match f.user {
+            .Some(u) => (u.id.clone(), if u.display_name.is_empty() { "Unknown" } else { u.display_name.clone() })
+            .None => ("", "System")
+        }
+        .None => ("", "System")
+    }
+}
+
+priv fn convert_chat(dto: GraphChatDto) -> bloodyteams.model.Chat {
+    let members: Vec<bloodyteams.model.ChatMember> = []
+    for m in dto.members {
+        members.push(bloodyteams.model.ChatMember { id: m.user_id.clone() ?? "", display_name: m.display_name.clone() ?? "" })
+    }
+    let chat = bloodyteams.model.Chat {
+        id: dto.id.clone()
+        topic: dto.topic.clone() ?? ""
+        is_group: dto.chat_type != "oneOnOne"
+        members: move members
+    }
+    if dto.last_message is .Some(last) {
+        chat.last_at = last.created_date_time.clone()
+        chat.last_sender_id = sender_of(last.from).0
+        if last.is_deleted {
+            chat.last_text = "This message was deleted."
+        } else if last.body is .Some(b) {
+            chat.last_text = bloodyteams.model.html_to_plain(b.content)
+        }
+    }
+    if dto.viewpoint is .Some(vp) { chat.last_read_at = vp.last_read.clone() ?? "" }
+    chat
+}
+
+priv fn convert_chat_message(dto: GraphChatMessageDto, me_id: str) -> bloodyteams.model.ChatMessage {
+    let (sender_id, sender_name) = sender_of(dto.from)
+    let body_html = match dto.body {
+        .Some(b) => b.content.clone()
+        .None => ""
+    }
+    bloodyteams.model.ChatMessage {
+        id: dto.id.clone()
+        sender_id: move sender_id
+        sender_name: move sender_name
+        created_at: dto.created_date_time.clone()
+        edited_at: dto.last_edited_date_time.clone()
+        deleted: dto.deleted_date_time.is_some()
+        body_text: bloodyteams.model.html_to_plain(body_html)
+        body_html: move body_html
+        reactions: aggregate_reactions(dto.reactions, me_id)
+    }
+}
 
 priv fn aggregate_reactions(raw: Vec<GraphReactionDto>, me_id: str) -> Vec<bloodyteams.model.Reaction> {
     let out: Vec<bloodyteams.model.Reaction> = []
+    let known = bloodyteams.model.emotes()
     for r in raw {
-        let key = r.reaction_type.trim()
+        // Graph sends some reactions as the emoji itself, so give each one its usual name
+        let key = match bloodyteams.model.emote_index(known, r.reaction_type) {
+            .Some(i) => known[i].key.clone()
+            .None => r.reaction_type.trim().clone()
+        }
         // Filter Teams internal non-reaction annotations (`follow`, `star`, `acks`)
         if key.is_empty() || key == "follow" || key == "star" || key == "acks" {
             continue
@@ -261,6 +404,16 @@ priv fn convert_reply(move dto: GraphReplyDto, channel_id: str, fallback_post_id
     }
 }
 
+/// Adds a reply in time order. Graph doesn't promise one, and usually sends the newest first.
+priv fn add_reply(mut list: Vec<bloodyteams.model.Reply>, move rep: bloodyteams.model.Reply) {
+    list.push(move rep)
+    let i = list.len() - 1
+    while i > 0 && bloodyteams.model.is_later(list[i - 1].created_at, list[i].created_at) {
+        list.swap(i - 1, i)
+        i -= 1
+    }
+}
+
 priv fn convert_post(move dto: GraphPostDto, team_id: str, channel_id: str, me_id: str) -> bloodyteams.model.Post {
     let (sender_id, sender_name) = match dto.from {
         .Some(f) => match f.user {
@@ -289,7 +442,7 @@ priv fn convert_post(move dto: GraphPostDto, team_id: str, channel_id: str, me_i
     }
     let replies: Vec<bloodyteams.model.Reply> = []
     for r in move dto.replies {
-        replies.push(convert_reply(move r, channel_id, dto.id, me_id))
+        add_reply(mut replies, convert_reply(move r, channel_id, dto.id, me_id))
     }
     let reply_count = replies.len()
     bloodyteams.model.Post {
@@ -440,7 +593,7 @@ pub fn TeamsClient.fetch_replies(
     let dto = resp.json<GraphRepliesListDto>() catch { _ => fail ApiError.Decode { detail: "invalid replies json" } }
     let replies: Vec<bloodyteams.model.Reply> = []
     for r in move dto.value {
-        replies.push(convert_reply(move r, channel_id, post_id, c.me_id))
+        add_reply(mut replies, convert_reply(move r, channel_id, post_id, c.me_id))
     }
     replies
 }
@@ -577,6 +730,87 @@ pub fn TeamsClient.set_reaction(
     let req = c.auth_headers(move base_req)?
     let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
     check_http_status(resp)?
+}
+
+/// Most pages of 50 chats fetched in one go.
+pub const MAX_CHAT_PAGES: u64 = 6u64
+
+/// Lists the user's visible chats (`GET /v1.0/me/chats`). Meeting chats are left out.
+pub fn TeamsClient.fetch_chats(c: TeamsClient) -> Vec<bloodyteams.model.Chat> needs { http.Client } fails { ApiError } {
+    let chats: Vec<bloodyteams.model.Chat> = []
+    let url = c.endpoints.my_chats_url()
+    for _ in 0..MAX_CHAT_PAGES {
+        let req = c.auth_headers(http.ClientRequest.get(url))?
+        let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+        check_http_status(resp)?
+        let dto = resp.json<GraphChatsListDto>() catch { _ => fail ApiError.Decode { detail: "invalid chats json" } }
+        for ch in dto.value {
+            if ch.chat_type == "meeting" { continue }
+            let hidden = match ch.viewpoint {
+                .Some(vp) => vp.is_hidden
+                .None => false
+            }
+            if !hidden { chats.push(convert_chat(ch)) }
+        }
+        let next = dto.next_link ?? ""
+        // The sign-in token goes along, so only follow a link back to Graph itself
+        if !next.starts_with("${c.endpoints.graph_base}/") { break }
+        url = move next
+    }
+    chats
+}
+
+/// Fetches the newest messages of a chat, oldest first (`GET /v1.0/chats/{id}/messages`).
+pub fn TeamsClient.fetch_chat_messages(c: TeamsClient, chat_id: str, top: u64) -> Vec<bloodyteams.model.ChatMessage> needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(chat_id) { fail ApiError.Validation { detail: "invalid chat_id" } }
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.chat_history_url(chat_id, top)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphChatMessagesListDto>() catch { _ => fail ApiError.Decode { detail: "invalid chat messages json" } }
+    // Graph answers newest first
+    let out: Vec<bloodyteams.model.ChatMessage> = []
+    let i = dto.value.len()
+    while i > 0 {
+        i -= 1
+        if dto.value[i].message_type == "message" { out.push(convert_chat_message(dto.value[i], c.me_id)) }
+    }
+    out
+}
+
+/// Sends a chat message (`POST /v1.0/chats/{id}/messages`).
+pub fn TeamsClient.send_chat_message(c: TeamsClient, chat_id: str, body_md: str) -> bloodyteams.model.ChatMessage needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(chat_id) { fail ApiError.Validation { detail: "invalid chat_id" } }
+    bloodyteams.model.validate_draft_post("", body_md) catch { e => fail ApiError.Validation { detail: "$e" } }
+    let payload = CreateReplyPayload {
+        body: GraphBodyDto { content_type: "html", content: bloodyteams.model.markdown_to_teams_html(body_md) }
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.chat_messages_url(chat_id)).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphChatMessageDto>() catch { _ => fail ApiError.Decode { detail: "invalid sent message json" } }
+    convert_chat_message(dto, c.me_id)
+}
+
+/// Whether an ID can go inside a quoted OData key, where a quote would change its meaning.
+priv fn is_quotable_id(id: str) -> bool { bloodyteams.model.is_valid_entity_id(id) && !id.contains("'") }
+
+/// Opens a one-on-one chat with `user_id` (`POST /v1.0/chats`). Graph returns the existing chat's
+/// ID when there already is one.
+pub fn TeamsClient.start_chat(c: TeamsClient, user_id: str) -> str needs { http.Client } fails { ApiError } {
+    if !is_quotable_id(c.me_id) || !is_quotable_id(user_id) { fail ApiError.Validation { detail: "invalid user_id" } }
+    if c.me_id == user_id { fail ApiError.Validation { detail: "you can't start a chat with yourself" } }
+    let payload = CreateChatPayload {
+        members: [
+            ChatMemberBindDto { roles: ["owner"], user_bind: "${c.endpoints.graph_base}/v1.0/users('${c.me_id}')" },
+            ChatMemberBindDto { roles: ["owner"], user_bind: "${c.endpoints.graph_base}/v1.0/users('$user_id')" },
+        ]
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.chats_url()).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphChatDto>() catch { _ => fail ApiError.Decode { detail: "invalid chat json" } }
+    if !bloodyteams.model.is_valid_entity_id(dto.id) { fail ApiError.Decode { detail: "chat missing id" } }
+    dto.id
 }
 
 /// Batch-fetches user presence statuses (`POST {presence_base}/presence/getpresence/`).

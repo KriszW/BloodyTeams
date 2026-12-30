@@ -1,0 +1,39 @@
+/// Opening attachment links in the system browser.
+namespace bloodyteams.ui
+
+/// True for plain `https://host...` links. Anything else from a server is refused.
+pub fn is_openable_url(url: str) -> bool {
+    if url.len() > 4096 || !url.starts_with("https://") || url.len() == 8 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '"' || b == '\'' || b == '\\' || b == '`' || b == '<' || b == '>' { return false }
+    }
+    let first = url.byte(8)
+    first != '/' && first != '?' && first != '#' && first != '@' && first != '-'
+}
+
+/// On Linux this runs in the background, because `xdg-open` can block until the browser closes.
+/// The URL is passed as a positional argument, so the shell never parses it.
+priv fn browser_command(url: str) -> std.sys.Command {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("open", [])
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler"])
+        _ => ("sh", ["-c", "command -v xdg-open >/dev/null || exit 127; xdg-open \"$$1\" >/dev/null 2>&1 &", "sh"])
+    }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, url)
+    cmd
+}
+
+/// Opens `url` in the default browser. Returns false if it is unsafe or nothing could open it.
+pub fn open_url(url: str) -> bool needs { std.sys.Process } {
+    if !is_openable_url(url) { return false }
+    let cmd = browser_command(url)
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match done {
+        .Some(out) => out.status == std.sys.Exit.Code { code: 0u8 }
+        .None => false
+    }
+}

@@ -33,7 +33,7 @@ pub fn TransferStatus.label(s: TransferStatus) -> str {
     }
 }
 
-/// Transfer entry displayed in BloodyTeams's P2P File Sharing Drawer.
+/// File sent or received in a direct message.
 @derive(Eq, Show)
 pub struct TransferItem {
     pub id: str
@@ -45,6 +45,10 @@ pub struct TransferItem {
     pub incoming: bool
     pub status: TransferStatus
     pub error_detail: str = ""
+    /// Teams user ID of the other side, which ties the transfer to their direct message.
+    pub peer_id: str = ""
+    /// The chat message this transfer follows, or empty to show it last.
+    pub after_message_id: str = ""
 }
 
 /// Verified file received from a peer over TCP.
@@ -247,8 +251,8 @@ pub fn receive_file_tcp(
 /// Default synthetic LAN peers shown in the P2P preview drawer alongside live discovered peers.
 pub fn sample_lan_peers() -> Vec<PeerEntry> {
     [
-        PeerEntry { peer_id: "peer-maya", display_name: "Maya Lin (LAN)", address: "127.0.0.1", tcp_port: 49201u16, team_id: "team-core", online: true },
-        PeerEntry { peer_id: "peer-devon", display_name: "Devon Brooks (LAN)", address: "127.0.0.1", tcp_port: 49202u16, team_id: "team-sec", online: true },
-        PeerEntry { peer_id: "peer-sora", display_name: "Sora Patel (LAN)", address: "127.0.0.1", tcp_port: 49203u16, team_id: "team-core", online: true },
+        PeerEntry { peer_id: "u-maya", display_name: "Maya Lin", address: "127.0.0.1", tcp_port: 49201u16, team_id: "team-core", online: true },
+        PeerEntry { peer_id: "u-devon", display_name: "Devon Brooks", address: "127.0.0.1", tcp_port: 49202u16, team_id: "team-sec", online: true },
+        PeerEntry { peer_id: "u-sora", display_name: "Sora Patel", address: "127.0.0.1", tcp_port: 49203u16, team_id: "team-core", online: true },
     ]
 }

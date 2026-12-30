@@ -1,0 +1,100 @@
+/// Simulated colleagues: they answer direct messages and start conversations of their own.
+/// Everything moves forward when the client asks for news, so runs are repeatable.
+namespace bloodyteams.mock
+
+/// An answer on its way to a chat, arriving after `polls` more requests.
+@derive(Eq, Show)
+pub struct PendingReply {
+    pub chat_id: str
+    pub text: str
+    pub polls: u64
+}
+
+/// How many times the chat list is fetched between messages nobody asked for.
+pub const CHATTER_EVERY: u64 = 2u64
+
+priv fn has_any(text: str, words: Vec<str>) -> bool {
+    for w in words {
+        if text.contains(w) { return true }
+    }
+    false
+}
+
+/// What a colleague would plausibly say to `text`.
+pub fn colleague_answer(text: str, turn: u64) -> str {
+    let t = std.text.ascii_lower_str(text)
+    let options: Vec<str> = if has_any(t, ["thank", "thx", "cheers"]) {
+        ["Any time! 🙌", "You're welcome 😊", "No problem at all."]
+    } else if has_any(t, ["meet", "call", "minutes", "lunch", "tomorrow", "today"]) {
+        ["That works for me. Send me an invite?", "I'm free after 14:00.", "Can we make it half an hour later?"]
+    } else if has_any(t, ["file", "release", "document", "draft"]) {
+        ["Got it, I'll have a look now 👀", "Thanks, reading it this afternoon.", "Is this the final version?"]
+    } else if t.contains("?") {
+        ["Good question. Let me check and get back to you.", "Yes, I think so 👍", "Not that I know of. Did something break?"]
+    } else if has_any(t, ["hi", "hello", "hey", "morning"]) {
+        ["Hey! How's it going?", "Hi 👋 What's up?", "Morning! ☕"]
+    } else {
+        ["Sounds good 👍", "Makes sense, thanks for letting me know.", "Nice! 🎉", "OK, I'll pick it up from here."]
+    }
+    options[turn % options.len()].clone()
+}
+
+/// The next message time: a minute after the last, starting at 13:22.
+pub fn MockTeamsDb.next_time(mut db: MockTeamsDb) -> str {
+    db.minutes += 1
+    let m = 13u64 * 60u64 + 21u64 + db.minutes
+    "2026-12-30T${two(std.num.min<u64>(m / 60u64, 23u64))}:${two(m % 60u64)}:00Z"
+}
+
+/// Adds a message from someone other than the signed-in user.
+pub fn MockTeamsDb.colleague_writes(mut db: MockTeamsDb, chat_idx: u64, text: str) {
+    let others: Vec<bloodyteams.model.ChatMember> = []
+    for m in db.chats[chat_idx].members {
+        if m.id != db.me.id { others.push(m.clone()) }
+    }
+    if others.is_empty() { return }
+    let who = others[db.minutes % others.len()].clone()
+    db.next_id += 1
+    let at = db.next_time()
+    db.chats[chat_idx].messages.push(msg("${db.next_id}", who.id, who.display_name, at, text))
+}
+
+/// Queues an answer to something the signed-in user just wrote.
+pub fn MockTeamsDb.expect_reply(mut db: MockTeamsDb, chat_id: str, text: str) {
+    if !db.live_people { return }
+    db.pending_replies.push(PendingReply { chat_id: chat_id.clone(), text: colleague_answer(text, db.minutes), polls: 1u64 })
+}
+
+/// Moves queued answers along, for one chat or for all when `chat_id` is empty.
+pub fn MockTeamsDb.deliver_replies(mut db: MockTeamsDb, chat_id: str) {
+    let waiting = std.mem.take(mut db.pending_replies)
+    for r in move waiting {
+        if !chat_id.is_empty() && r.chat_id != chat_id {
+            db.pending_replies.push(move r)
+        } else if r.polls > 0u64 {
+            db.pending_replies.push(PendingReply { chat_id: r.chat_id, text: r.text, polls: r.polls - 1u64 })
+        } else {
+            for i in 0..db.chats.len() {
+                if db.chats[i].id == r.chat_id {
+                    db.colleague_writes(i, r.text)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Now and then, someone writes first.
+pub fn MockTeamsDb.maybe_chatter(mut db: MockTeamsDb) {
+    if !db.live_people || db.chats.is_empty() { return }
+    db.list_polls += 1
+    if db.list_polls % CHATTER_EVERY != 0u64 { return }
+    let lines: Vec<str> = [
+        "Are you around? Quick question about the rollout.", "Coffee in ten minutes? ☕", "The customer just signed 🎉",
+        "Can you look at my review when you get a chance?", "Heads up, the build is red again.", "Did you see the town hall invite?",
+        "I moved our one-to-one to Thursday, hope that's OK.", "Your fix is live, thanks! 🚀",
+    ]
+    let turn = db.list_polls / CHATTER_EVERY
+    let chat_idx = (turn * 5u64 + 2u64) % db.chats.len()
+    db.colleague_writes(chat_idx, lines[turn % lines.len()])
+}
