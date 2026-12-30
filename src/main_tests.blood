@@ -1,5 +1,54 @@
+/// Unit tests for CLI launch configuration and argument parsing (happy, sad, and bad paths).
 namespace bloodyteams
 
-test "version_string returns BloodyTeams release identifier" {
+test "happy: version_string and help_text describe BloodyTeams" {
     assert version_string() == "BloodyTeams 0.1.0"
+    let h = help_text()
+    assert h.contains("BloodyTeams 0.1.0")
+    assert h.contains("--mock")
+    assert h.contains("--server")
+    assert h.contains("--token")
+}
+
+test "happy: parse_args handles default mock mode, custom server+token, version, and help flags" {
+    let def_cfg = parse_args([])
+    assert def_cfg.use_embedded_mock
+    assert def_cfg.parse_error.is_none()
+    assert def_cfg.bearer_token == "bloodyteams-mock-token"
+
+    let mock_cfg = parse_args(["--mock"])
+    assert mock_cfg.use_embedded_mock && mock_cfg.parse_error.is_none()
+
+    let srv_cfg = parse_args(["--server", "http://127.0.0.1:9001", "--token", "sec-tok-42"])
+    assert !srv_cfg.use_embedded_mock
+    assert srv_cfg.server_url == "http://127.0.0.1:9001"
+    assert srv_cfg.bearer_token == "sec-tok-42"
+    assert srv_cfg.parse_error.is_none()
+
+    let ver_long = parse_args(["--version"])
+    assert ver_long.show_version && ver_long.parse_error.is_none()
+    let ver_short = parse_args(["-V"])
+    assert ver_short.show_version && ver_short.parse_error.is_none()
+
+    let help_long = parse_args(["--help"])
+    assert help_long.show_help && help_long.parse_error.is_none()
+    let help_short = parse_args(["-h"])
+    assert help_short.show_help && help_short.parse_error.is_none()
+}
+
+test "sad and bad: parse_args rejects missing/blank option values and unknown arguments" {
+    let missing_srv = parse_args(["--server"])
+    assert missing_srv.parse_error.is_some()
+
+    let blank_srv = parse_args(["--server", "   "])
+    assert blank_srv.parse_error.is_some()
+
+    let missing_tok = parse_args(["--token"])
+    assert missing_tok.parse_error.is_some()
+
+    let blank_tok = parse_args(["--token", ""])
+    assert blank_tok.parse_error.is_some()
+
+    let unknown = parse_args(["--nonexistent-flag"])
+    assert unknown.parse_error is .Some(msg) && msg.contains("--nonexistent-flag")
 }

@@ -1,0 +1,532 @@
+/// End-to-End UI-Click Test Suite against a live local Mock Microsoft Teams HTTP Server.
+/// Boots the real stateful Mock Teams server on 127.0.0.1:<ephemeral_port>, renders the real
+/// red-black Discord-style `pkg/ui` interface headlessly (`ui.Scene` + `ui.Window.headless`),
+/// looks up real laid-out widget bounding boxes (`scene.rect_of(id)`), synthesizes real pointer
+/// clicks (`Move`/`Down`/`Up`) and text/key inputs (`Commit`/`Key`), runs `ui.lint_layout`,
+/// and verifies live HTTP traffic & state synchronization on both client and Mock Teams server.
+namespace bloodyteams.e2e
+
+/// Headless UI-click driver binding the live `AppState` to a real `pkg/ui` `Scene` and `Window`.
+struct UiDriver {
+    scene: ui.Scene<bloodyteams.ui.Msg>
+    sh: ui.Window
+    state: bloodyteams.ui.AppState
+}
+
+priv fn UiDriver.new(move state: bloodyteams.ui.AppState) -> UiDriver {
+    let scene = ui.Scene.open<bloodyteams.ui.Msg>(1024u64, 1280.0, 820.0)
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let d = UiDriver { scene: move scene, sh: move sh, state: move state }
+    d.step()
+    d
+}
+
+/// Steps one full layout + paint frame using `bloodyteams.ui.draw_app`.
+priv fn UiDriver.step(mut d: UiDriver) {
+    let _ = d.scene.step_with(d.state, mut d.sh, ui.OutlineText {}, bloodyteams.ui.draw_app)
+}
+
+/// Flushes queued live HTTP API and P2P TCP effects, invalidates the scene, and re-renders.
+priv fn UiDriver.flush_and_step(mut d: UiDriver) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    if !d.state.pending_effects.is_empty() {
+        d.state.flush_api_effects()
+        d.state.flush_p2p_effects()
+        d.scene.invalidate()
+    }
+    d.step()
+}
+
+/// Looks up the real laid-out bounding box of `id`, verifies it is visible and non-zero,
+/// moves the pointer to its center, clicks (`Down` + `Up`), flushes live effects, and re-steps.
+priv fn UiDriver.click(mut d: UiDriver, id: ui.Id) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    let .Some(r) = d.scene.rect_of(id) else {
+        assert false
+        return
+    }
+    assert r.w > 0.0 && r.h > 0.0
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    d.scene.input_with(mut d.state, ui.Input.Move { x: cx, y: cy }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+    d.scene.input_with(mut d.state, ui.Input.Down { x: cx, y: cy }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+    d.scene.input_with(mut d.state, ui.Input.Up { x: cx, y: cy }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+    d.flush_and_step()
+}
+
+/// Clicks a text input widget at its real laid-out coordinates, commits text, and flushes/steps.
+priv fn UiDriver.click_and_type(mut d: UiDriver, id: ui.Id, text: str) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    d.click(id)
+    d.scene.input_with(mut d.state, ui.Input.Commit { text: text.clone() }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+    d.flush_and_step()
+}
+
+/// Dispatches a keyboard input event into the real scene and flushes/steps.
+priv fn UiDriver.press_key(mut d: UiDriver, key: ui.KeyIn, mods: ui.Mods) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    d.scene.input_with(mut d.state, ui.Input.Key { key, mods }, bloodyteams.ui.draw_app, bloodyteams.ui.update_state)
+    d.flush_and_step()
+}
+
+priv fn UiDriver.press_char(mut d: UiDriver, ch: u32) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    d.press_key(ui.KeyIn.Char { ch }, ui.Mods {})
+}
+
+// --- Canonical UI widget IDs matching `src/ui/components.blood` ---
+
+priv fn id_rail(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("rail").child(leaf)
+}
+
+priv fn id_team_btn(idx: u64) -> ui.Id {
+    ui.key("root").child("workspace").child("rail").child("teams-scroll").child("team-$idx")
+}
+
+priv fn id_chan_btn(idx: u64) -> ui.Id {
+    ui.key("root").child("workspace").child("sidebar").child("chan-scroll").child("chan-$idx")
+}
+
+priv fn id_status_cycle() -> ui.Id {
+    ui.key("root").child("workspace").child("sidebar").child("status-bar").child("btn-status-cycle")
+}
+
+priv fn id_feed_header(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("feed-header").child(leaf)
+}
+
+priv fn id_dismiss_error() -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("error-banner").child("error-box").child("btn-dismiss-error")
+}
+
+priv fn id_composer(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child(leaf)
+}
+
+priv fn id_composer_action(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("new-post-wrap").child("new-post-card").child("composer-actions").child(leaf)
+}
+
+priv fn id_post_action(post_idx: u64, leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("post-scroll").child("post-$post_idx").child("actions-$post_idx").child(leaf)
+}
+
+priv fn id_vim_bar(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("feed-col").child("vim-bar").child(leaf)
+}
+
+priv fn id_drawer_close() -> ui.Id {
+    ui.key("root").child("workspace").child("right-drawer").child("drawer-head").child("btn-close-drawer")
+}
+
+priv fn id_reply_composer(leaf: str) -> ui.Id {
+    ui.key("root").child("workspace").child("right-drawer").child("reply-composer").child(leaf)
+}
+
+priv fn id_p2p_send(peer_idx: u64) -> ui.Id {
+    ui.key("root").child("workspace").child("right-drawer").child("peer-$peer_idx").child("p2p-send-$peer_idx")
+}
+
+priv fn id_search_input() -> ui.Id {
+    ui.key("root").child("search-modal").child("search-panel").child("search-input")
+}
+
+priv fn id_search_filter(leaf: str) -> ui.Id {
+    ui.key("root").child("search-modal").child("search-panel").child("search-filters").child(leaf)
+}
+
+priv fn id_search_hit(idx: u64) -> ui.Id {
+    ui.key("root").child("search-modal").child("search-panel").child("search-results").child("search-hit-$idx")
+}
+
+priv fn id_help_close() -> ui.Id {
+    ui.key("root").child("help-modal").child("help-panel").child("help-head").child("btn-close-help")
+}
+
+/// Checks if the live Mock Teams server recorded a request containing `needle`.
+priv fn mock_logged(db: std.sync.Shared<std.sync.Mutex<bloodyteams.mock.MockTeamsDb>>, needle: str) -> bool {
+    std.sync.Shared.with_mutex(db, { st =>
+        for entry in st.request_log {
+            if entry.contains(needle) { break true }
+        } else { false }
+    })
+}
+
+/// Counts blocking layout lint findings (zero-size controls, tiny hit targets, overlaps, duplicate keys).
+priv fn count_blocking_layout_defects(scene: ui.Scene<bloodyteams.ui.Msg>) -> u64 {
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {})
+    let blocking: u64 = 0u64
+    for f in findings {
+        match f.rule {
+            .ZeroSizeInteractive | .TinyHitTarget | .SiblingOverlap | .DuplicateSiblingKey => {
+                blocking += 1u64
+            }
+            _ => ()
+        }
+    }
+    blocking
+}
+
+// ============================================================================
+// E2E Test 1: Boot, Layout Audit, and Discord Server/Channel Clicking
+// ============================================================================
+
+test "e2e happy: boot UI against live Mock Teams API, pass layout lint, and click Teams & Channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    let state = bloodyteams.ui.AppState.new(move client)
+                    state.bootstrap_sync()
+
+                    assert state.error_banner.is_empty()
+                    assert state.me.id == "u-alex"
+                    assert state.teams.len() == 3u64
+                    assert state.all_channels.len() == 6u64
+                    assert state.all_posts.len() == 7u64
+
+                    let d = UiDriver.new(move state)
+
+                    // Audit full red-black Discord layout for zero blocking layout defects!
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+
+                    // Verify laid-out bounding boxes of Server Rail, Sidebar, and Feed controls
+                    assert d.scene.rect_of(id_team_btn(0u64)).is_some()
+                    assert d.scene.rect_of(id_team_btn(1u64)).is_some()
+                    assert d.scene.rect_of(id_chan_btn(0u64)).is_some()
+                    assert d.scene.rect_of(id_feed_header("btn-new-post")).is_some()
+
+                    // Click Team #2 ("Red Team Ops") on the left Discord-style Server Rail
+                    d.click(id_team_btn(1u64))
+                    assert d.state.selected_team == 1u64
+                    assert d.state.teams[d.state.selected_team].id == "team-sec"
+                    assert d.state.active_channels().len() == 2u64
+                    assert mock_logged(db, "GET /v1.0/teams/team-sec/channels")
+
+                    // Click Channel #2 ("zero-trust") in the Channel Sidebar
+                    d.click(id_chan_btn(1u64))
+                    assert d.state.selected_channel == 1u64
+                    let .Some(cur_ch) = d.state.current_channel() else {
+                        assert false
+                        return
+                    }
+                    assert cur_ch.display_name == "zero-trust"
+                    assert mock_logged(db, "GET /v1.0/teams/team-sec/channels/19%3Asec-zt%40thread.tacv2/messages")
+                    assert d.state.active_posts().len() == 1u64
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// E2E Test 2: True Post Creation, Thread Replies, Reactions, and Soft-Delete
+// ============================================================================
+
+test "e2e happy: click UI to create structured post, reply in thread drawer, toggle reactions, and delete post" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    let state = bloodyteams.ui.AppState.new(move client)
+                    state.bootstrap_sync()
+                    let d = UiDriver.new(move state)
+
+                    // 1. Click "+ New Post" to open structured Post Composer
+                    assert !d.state.composer_open
+                    d.click(id_feed_header("btn-new-post"))
+                    assert d.state.composer_open
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+
+                    // 2. Click Subject field, type subject; click Body field, type Markdown body; click High badge
+                    d.click_and_type(id_composer("post-subject-field"), "Q4 Architecture Review")
+                    d.click_and_type(id_composer("post-body-field"), "Reviewing **Blood** native client.")
+                    d.click(id_composer_action("imp-high"))
+                    assert d.state.draft_subject == "Q4 Architecture Review"
+                    assert d.state.draft_body == "Reviewing **Blood** native client."
+                    assert d.state.draft_importance == .High
+
+                    // 3. Click "Publish Post" -> verify real HTTP POST + new post rendered in feed
+                    d.click(id_composer_action("btn-publish-post"))
+                    assert d.state.error_banner.is_empty()
+                    assert !d.state.composer_open
+                    assert mock_logged(db, "POST /v1.0/teams/team-core/channels/19%3Acore-general%40thread.tacv2/messages")
+                    let posts_after_create = d.state.active_posts()
+                    assert posts_after_create.len() == 3u64
+                    assert posts_after_create[2].subject == "Q4 Architecture Review"
+                    assert posts_after_create[2].importance == .High
+                    assert posts_after_create[2].body_text == "Reviewing Blood native client."
+
+                    // 4. Open Thread Drawer on Post #0 (which has 2 seeded replies) and send a 3rd reply
+                    d.click(id_post_action(0u64, "open-thread-0"))
+                    assert d.state.drawer == .Thread
+                    assert count_blocking_layout_defects(d.scene) == 0u64
+                    d.click_and_type(id_reply_composer("reply-body-field"), "Verified end-to-end via UI click!")
+                    d.click(id_reply_composer("btn-send-reply"))
+                    assert d.state.error_banner.is_empty()
+                    assert mock_logged(db, "POST /v1.0/teams/team-core/channels/19%3Acore-general%40thread.tacv2/messages/1800000000001/replies")
+                    let .Some(tpost) = d.state.open_thread_post() else {
+                        assert false
+                        return
+                    }
+                    assert tpost.replies.len() == 3u64
+                    assert tpost.replies[2].body_text == "Verified end-to-end via UI click!"
+
+                    // Close Thread Drawer via its Close button
+                    d.click(id_drawer_close())
+                    assert d.state.drawer == .Closed
+
+                    // 5. Click Reaction button on Post #0 to add like (2 -> 3), then click again to remove (3 -> 2)
+                    d.click(id_post_action(0u64, "react-0-like"))
+                    assert mock_logged(db, "PUT /api/chatsvc/emea/v1/users/ME/conversations/19%3Acore-general%40thread.tacv2/messages/1800000000001/properties")
+                    let p0_liked = d.state.active_posts()[0]
+                    assert p0_liked.reactions[0].key == "like" && p0_liked.reactions[0].count == 3u64 && p0_liked.reactions[0].reacted_by_me
+
+                    d.click(id_post_action(0u64, "react-0-like"))
+                    assert mock_logged(db, "DELETE /api/chatsvc/emea/v1/users/ME/conversations/19%3Acore-general%40thread.tacv2/messages/1800000000001/properties")
+                    let p0_unliked = d.state.active_posts()[0]
+                    assert p0_unliked.reactions[0].count == 2u64 && !p0_unliked.reactions[0].reacted_by_me
+
+                    // 6. Click "Delete" button on Alex's own post (#1) -> soft-delete via real HTTP POST
+                    d.click(id_post_action(1u64, "delete-post-1"))
+                    assert mock_logged(db, "POST /v1.0/teams/team-core/channels/19%3Acore-general%40thread.tacv2/messages/1800000000002/softDelete")
+                    assert d.state.active_posts()[1].deleted
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// E2E Test 3: Vim Motions, Ex-Commands, Universal Fuzzy Search, P2P, Presence
+// ============================================================================
+
+test "e2e happy: exercise Vim motions, ex-commands, universal fuzzy search jump, real P2P TCP transfer, and presence click" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    let state = bloodyteams.ui.AppState.new(move client)
+                    state.bootstrap_sync()
+                    let d = UiDriver.new(move state)
+
+                    // 1. Vim motions: j moves down, k moves up, Enter opens thread, Esc closes it
+                    assert d.state.selected_post == 0u64
+                    d.press_char(106u32) // 'j'
+                    assert d.state.selected_post == 1u64
+                    d.press_char(107u32) // 'k'
+                    assert d.state.selected_post == 0u64
+                    d.press_key(ui.KeyIn.Enter, ui.Mods {})
+                    assert d.state.drawer == .Thread
+                    d.press_key(ui.KeyIn.Escape, ui.Mods {})
+                    assert d.state.drawer == .Closed
+
+                    // 2. Vim Help cheat-sheet modal ('?' to open, click Close button to dismiss)
+                    d.press_char(63u32) // '?'
+                    assert d.state.modal == .Help
+                    d.click(id_help_close())
+                    assert d.state.modal == .None
+
+                    // 3. Vim ex-command bar (':' -> type "ch incident-response" -> click Run)
+                    d.press_char(58u32) // ':'
+                    assert d.state.vim.mode == .Command
+                    d.click_and_type(id_vim_bar("vim-cmd-field"), "ch incident-response")
+                    d.click(id_vim_bar("btn-run-cmd"))
+                    assert d.state.vim.mode == .Normal
+                    let .Some(inc_ch) = d.state.current_channel() else {
+                        assert false
+                        return
+                    }
+                    assert inc_ch.display_name == "incident-response"
+
+                    // 4. Universal Fuzzy Search: click Search button -> type "trigram" -> click top result
+                    d.click(id_feed_header("btn-search"))
+                    assert d.state.modal == .Search
+                    d.click_and_type(id_search_input(), "trigram")
+                    assert !d.state.search_hits.is_empty()
+                    assert d.state.search_hits[0].title.contains("RFC-042")
+                    assert d.state.search_index.last_stats.bitmask_rejected > 0u64
+                    d.click(id_search_hit(0u64))
+                    assert d.state.modal == .None
+                    assert d.state.drawer == .Thread
+                    let .Some(arch_ch) = d.state.current_channel() else {
+                        assert false
+                        return
+                    }
+                    assert arch_ch.display_name == "architecture"
+
+                    // 5. P2P File Sharing Drawer: click rail P2P button -> click Send File -> real loopback TCP SHA-256 transfer!
+                    let xfers_before = d.state.p2p_transfers.len()
+                    d.click(id_rail("rail-p2p"))
+                    assert d.state.drawer == .P2p
+                    d.click(id_p2p_send(0u64))
+                    assert d.state.error_banner.is_empty()
+                    assert d.state.p2p_transfers.len() == xfers_before + 1u64
+                    let latest_xfer = d.state.p2p_transfers[d.state.p2p_transfers.len() - 1u64]
+                    assert latest_xfer.status == .Verified
+                    assert latest_xfer.sha256_short.len() == 12u64
+
+                    // Verify newly transferred P2P file is immediately searchable via Universal Fuzzy Search!
+                    d.click(id_rail("rail-search"))
+                    d.click(id_search_filter("filter-files"))
+                    d.click_and_type(id_search_input(), "snapshot")
+                    assert !d.state.search_hits.is_empty()
+                    assert d.state.search_hits[0].kind == .File
+                    d.press_key(ui.KeyIn.Escape, ui.Mods {})
+                    assert d.state.modal == .None
+
+                    // 6. Click sidebar Presence button -> updates live Mock Teams server & client state
+                    assert d.state.me.presence == .Available
+                    d.click(id_status_cycle())
+                    assert d.state.me.presence == .Busy
+                    assert mock_logged(db, "PUT /v1/me/forceavailability/")
+                    let server_pres = std.sync.Shared.with_mutex(db, { st => st.me.presence })
+                    assert server_pres == .Busy
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// E2E Test 4: Sad & Bad UI Error Paths (Validation, HTTP 500 Faults, Corrupt JSON)
+// ============================================================================
+
+test "e2e sad and bad: empty post validation, HTTP 500 fault preserves draft, and corrupt JSON degrades cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex<bloodyteams.mock.MockTeamsDb>(bloodyteams.mock.MockTeamsDb.seeded())
+        defer std.sync.Shared.release_mutex(move db)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let (listener, _port, base_url) = bloodyteams.mock.bind_local_mock()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let db_srv = db.share()
+                defer std.sync.Shared.release_mutex(move db_srv)
+                let stop_srv = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_srv)
+                let _: Option<()> = try bloodyteams.mock.serve_until_stopped(listener, db_srv, stop_srv)
+            }
+            defer {
+                stop.with({ a => a.store(true, .Release) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { tls.Unaudited } {
+                provide { http.DnsLookup, std.sys.TlsRoots.Empty, http.ClientFetch(fetch_cfg) } {
+                    let client = bloodyteams.api.TeamsClient.for_mock(base_url, "bloodyteams-mock-token")
+                    let state = bloodyteams.ui.AppState.new(move client)
+                    state.bootstrap_sync()
+                    let d = UiDriver.new(move state)
+
+                    // 1. Bad input: click Publish Post with empty body -> client-side validation banner, zero POST sent
+                    d.click(id_feed_header("btn-new-post"))
+                    d.click(id_composer_action("btn-publish-post"))
+                    assert d.state.error_banner.contains("cannot be empty")
+                    assert !mock_logged(db, "POST /v1.0/teams/")
+
+                    // Click Dismiss button on crimson error banner
+                    d.click(id_dismiss_error())
+                    assert d.state.error_banner.is_empty()
+
+                    // 2. Sad server fault: inject HTTP 500 on live Mock Teams API -> verify draft preserved!
+                    d.click_and_type(id_composer("post-subject-field"), "Resilient Draft")
+                    d.click_and_type(id_composer("post-body-field"), "Must survive HTTP 500!")
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceStatus { status: 500u16 } })
+
+                    d.click(id_composer_action("btn-publish-post"))
+                    assert d.state.error_banner.contains("500")
+                    assert d.state.composer_open
+                    assert d.state.draft_subject == "Resilient Draft"
+                    assert d.state.draft_body == "Must survive HTTP 500!"
+
+                    // Recover: clear fault on Mock server and click Publish Post again -> succeeds!
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .None })
+                    d.click(id_composer_action("btn-publish-post"))
+                    assert d.state.error_banner.is_empty()
+                    assert !d.state.composer_open
+                    assert d.state.active_posts().len() == 3u64
+                    assert d.state.active_posts()[2].subject == "Resilient Draft"
+
+                    // 3. Bad payload: inject malformed JSON on live Mock server -> clicking Team #2 shows graceful decode error
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .ForceMalformedJson })
+                    d.click(id_team_btn(1u64))
+                    assert !d.state.error_banner.is_empty()
+                    assert d.state.teams.len() == 3u64
+
+                    // Clear fault & dismiss error -> app recovers cleanly
+                    std.sync.Shared.with_mutex(db, { mut st => st.fault = .None })
+                    d.click(id_dismiss_error())
+                    assert d.state.error_banner.is_empty()
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,90 @@
+/// Unit tests for the Obsidian-Crimson theme tokens and pure UI state reducer (`update_state`)
+/// covering happy, sad, and bad boundary paths.
+namespace bloodyteams.ui
+
+priv fn make_offline_state() -> AppState {
+    let client = bloodyteams.api.TeamsClient.for_mock("http://127.0.0.1:1", "tok")
+    let s = AppState.new(move client)
+    let db = bloodyteams.mock.MockTeamsDb.seeded()
+    s.me = db.me
+    s.users = db.users
+    s.teams = db.teams
+    s.all_channels = db.channels
+    s.all_posts = db.posts
+    s.rebuild_search_index()
+    s
+}
+
+test "happy: crimson_colors, presence_color, and vim_mode_color return distinct themed tokens" {
+    let c = crimson_colors()
+    assert presence_color(c, .Available) != presence_color(c, .Busy)
+    assert presence_color(c, .Away) != presence_color(c, .Offline)
+    assert vim_mode_color(c, .Normal) != vim_mode_color(c, .Insert)
+    assert vim_mode_color(c, .Command) != vim_mode_color(c, .Search)
+}
+
+test "happy: pure reducer toggles composer, P2P drawer, search filters, and Vim yank register" {
+    let s = make_offline_state()
+    let cmds = ui.Cmds.new<Msg>()
+
+    let c1 = update_state(mut s, .ToggleNewPostComposer, move cmds)
+    assert s.composer_open && s.vim.mode == .Insert
+
+    let c2 = update_state(mut s, .CancelNewPostComposer, move c1)
+    assert !s.composer_open && s.vim.mode == .Normal
+
+    let c3 = update_state(mut s, .ToggleP2pDrawer, move c2)
+    assert s.drawer == .P2p
+
+    let c4 = update_state(mut s, .CloseDrawer, move c3)
+    assert s.drawer == .Closed
+
+    // Vim chord `yy` yanks currently selected post body into register
+    let c5 = update_state(mut s, .VimKey { ch: 121u32, ctrl: false, cmd: false }, move c4)
+    let _ = update_state(mut s, .VimKey { ch: 121u32, ctrl: false, cmd: false }, move c5)
+    assert s.vim.yank_register.contains("BloodyTeams")
+}
+
+test "sad: pure reducer rejects empty reply, reply with no open thread, and unknown ex-command" {
+    let s = make_offline_state()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Reply without open thread
+    let c1 = update_state(mut s, .SubmitReply, move cmds)
+    assert s.error_banner.contains("No post thread open")
+    assert s.pending_effects.is_empty()
+
+    // Open thread then submit blank reply
+    let c2 = update_state(mut s, .OpenThread { idx: 0u64 }, move c1)
+    let c3 = update_state(mut s, .ReplyBodyChanged { text: "   \n  " }, move c2)
+    let c4 = update_state(mut s, .SubmitReply, move c3)
+    assert s.error_banner.contains("Reply body cannot be empty")
+    assert s.pending_effects.is_empty()
+
+    // Unknown ex-command reports clear error without trapping
+    let c5 = update_state(mut s, .VimCommandChanged { text: "boguscmd arg" }, move c4)
+    let _ = update_state(mut s, .SubmitVimCommand, move c5)
+    assert s.error_banner.contains("Unknown Vim command")
+}
+
+test "bad: pure reducer safely ignores out-of-bounds indices and empty workspace submissions" {
+    let client = bloodyteams.api.TeamsClient.for_mock("http://127.0.0.1:1", "tok")
+    let empty = AppState.new(move client)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Submitting a post when no teams/channels are loaded shows validation error
+    let c1 = update_state(mut empty, .PostBodyChanged { text: "hello" }, move cmds)
+    let c2 = update_state(mut empty, .SubmitNewPost, move c1)
+    assert empty.error_banner.contains("Select a channel")
+    assert empty.pending_effects.is_empty()
+
+    // Out-of-bounds team, channel, post, thread, reaction, delete, search hit indices never trap
+    let c3 = update_state(mut empty, .SelectTeam { idx: 999u64 }, move c2)
+    let c4 = update_state(mut empty, .SelectChannel { idx: 999u64 }, move c3)
+    let c5 = update_state(mut empty, .SelectPost { idx: 999u64 }, move c4)
+    let c6 = update_state(mut empty, .OpenThread { idx: 999u64 }, move c5)
+    let c7 = update_state(mut empty, .ToggleReaction { post_idx: 999u64, key: "like" }, move c6)
+    let c8 = update_state(mut empty, .DeletePost { post_idx: 999u64 }, move c7)
+    let _ = update_state(mut empty, .SelectSearchHit { idx: 999u64 }, move c8)
+    assert empty.drawer == .Closed && empty.pending_effects.is_empty()
+}
