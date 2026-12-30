@@ -1,0 +1,183 @@
+/// Comprehensive unit and real loopback TCP socket tests for Preview 2:
+/// Cross-Platform P2P File Sharing (happy, sad, and bad/adversarial paths).
+namespace bloodyteams.p2p
+
+// --- Happy paths: Wire Protocol, Chunk SHA-256, Filename Sanitizer, UDP Beacons ---
+
+test "happy: BTP2 frame encoding/decoding and chunk SHA-256 verification round-trip" {
+    let payload = std.bytes.of_str("hello blood p2p")
+    let wire = encode_frame(.Offer, payload.view_of())?
+    let decoded = decode_frame(wire.view_of())?
+    assert decoded.kind == .Offer
+    assert std.text.from_utf8(decoded.payload)? == "hello blood p2p"
+
+    let chunk_data = std.bytes.of_str("verified chunk contents")
+    let chunk_wire = encode_chunk_payload(7u64, chunk_data.view_of())
+    let (idx, verified) = decode_and_verify_chunk(chunk_wire.view_of())?
+    assert idx == 7u64
+    assert std.text.from_utf8(verified)? == "verified chunk contents"
+}
+
+test "happy: sanitize_filename permits safe cross-platform filenames" {
+    assert sanitize_filename("architecture-v2.pdf")? == "architecture-v2.pdf"
+    assert sanitize_filename("  quarterly_report 2026.tar.gz  ")? == "quarterly_report 2026.tar.gz"
+}
+
+test "happy: UDP LAN peer discovery beacon round-trips cleanly" {
+    let beacon = PeerBeacon {
+        peer_id: "peer-alex"
+        display_name: "Alex Vance"
+        tcp_port: 49152u16
+        team_id: "team-core"
+    }
+    let raw = encode_beacon(beacon)?
+    let parsed = decode_beacon(raw.view_of())?
+    assert parsed == beacon
+}
+
+test "happy: real loopback TCP multi-chunk P2P file transfer verifies SHA-256 end-to-end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listen_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.parse("127.0.0.1")?
+            port: 0u16
+        }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr.parse("127.0.0.1")?
+            port
+        }
+
+        // Build a 90 KiB payload spanning 3 verified 32 KiB chunks!
+        let payload_bytes = std.bytes.Bytes.with_capacity(90_000u64)
+        for i in 0..90_000u64 {
+            payload_bytes.push_byte(((i * 31u64 + 7u64) % 251u64).to_u8())
+        }
+        let payload = std.bytes.Bytes.into_vec(move payload_bytes)
+        let expected_hash = sha256_hex(payload.view_of())
+
+        scope {
+            let rx_task = fork {
+                receive_file_tcp(listener, DEFAULT_MAX_FILE_BYTES, true)?
+            }
+            let tx_res = try send_file_tcp(target_addr, "xfer-001", "Alex Vance", "multi-chunk.bin", payload.view_of())
+            let rx_res = std.tasks.Task.join(move rx_task)
+            let .Ok(sent_offer) = tx_res else {
+                assert false
+                return
+            }
+            let .Ok(received) = rx_res else {
+                assert false
+                return
+            }
+            assert sent_offer.total_chunks == 3u64
+            assert sent_offer.sha256_hex == expected_hash
+            assert received.safe_filename == "multi-chunk.bin"
+            assert received.bytes.len() == 90_000u64
+            assert sha256_hex(received.bytes.view_of()) == expected_hash
+        }
+    }
+}
+
+// --- Sad paths: User rejection, size cap exceeded, truncated socket ---
+
+test "sad: receiver declining an offer cleanly rejects sender over real TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.parse("127.0.0.1")?, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.parse("127.0.0.1")?, port }
+        let data = std.bytes.of_str("secret notes")
+
+        scope {
+            let rx_task = fork {
+                receive_file_tcp(listener, DEFAULT_MAX_FILE_BYTES, false)?
+            }
+            let tx_res = try send_file_tcp(target, "xfer-rej", "Alex", "notes.txt", data.view_of())
+            let rx_res = std.tasks.Task.join(move rx_task)
+            assert tx_res is .Err(P2pError.Rejected { .. })
+            assert rx_res is .Err(P2pError.Rejected { .. })
+        }
+    }
+}
+
+test "sad: receiver enforces max_file_bytes policy and rejects oversized offers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.parse("127.0.0.1")?, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.parse("127.0.0.1")?, port }
+        let data = std.bytes.of_str("this payload exceeds the tiny 8 byte receiver policy")
+
+        scope {
+            let rx_task = fork {
+                receive_file_tcp(listener, 8u64, true)?
+            }
+            let tx_res = try send_file_tcp(target, "xfer-big", "Alex", "big.txt", data.view_of())
+            let rx_res = std.tasks.Task.join(move rx_task)
+            assert tx_res is .Err(P2pError.Rejected { .. })
+            assert rx_res is .Err(P2pError.FileTooLarge { .. })
+        }
+    }
+}
+
+// --- Bad / Adversarial paths: Corrupt chunks, bad magic/version, path traversal, forged beacons ---
+
+test "bad: decode_and_verify_chunk rejects single-bit corruption with ChecksumMismatch" {
+    let chunk_data = std.bytes.of_str("authentic payload bytes")
+    let wire = encode_chunk_payload(2u64, chunk_data.view_of())
+    // Flip a single bit in the payload body
+    wire[wire.len() - 1] = wire[wire.len() - 1] ^ 0x01u8
+    let res = try decode_and_verify_chunk(wire.view_of())
+    assert res == .Err(P2pError.ChecksumMismatch { chunk_index: 2u64 })
+}
+
+test "bad: decode_frame rejects bad magic, unsupported version, unknown type, oversized length, and truncation" {
+    let bad_magic: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try decode_frame(bad_magic.view_of())) == .Err(P2pError.BadMagic)
+
+    let bad_ver: Vec<u8> = [0x42u8, 0x54u8, 0x50u8, 0x32u8, 99u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try decode_frame(bad_ver.view_of())) == .Err(P2pError.UnsupportedVersion { version: 99u8 })
+
+    let bad_kind: Vec<u8> = [0x42u8, 0x54u8, 0x50u8, 0x32u8, 1u8, 250u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try decode_frame(bad_kind.view_of())) == .Err(P2pError.UnknownFrameType { kind: 250u8 })
+
+    let huge_len: Vec<u8> = [0x42u8, 0x54u8, 0x50u8, 0x32u8, 1u8, 1u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8]
+    assert (try decode_frame(huge_len.view_of())) is .Err(P2pError.FrameTooLarge { .. })
+
+    let trunc: Vec<u8> = [0x42u8, 0x54u8, 0x50u8]
+    assert (try decode_frame(trunc.view_of())) == .Err(P2pError.TruncatedFrame)
+}
+
+test "bad: sanitize_filename blocks path traversal, absolute paths, Windows drives, hidden dotfiles, and control chars" {
+    for evil in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "../etc/passwd",
+        "subdir/file.txt",
+        "subdir\\file.txt",
+        "C:evil.exe",
+        ".ssh_authorized_keys",
+        "bad<name>.txt",
+        "bad|pipe.txt",
+    ] {
+        assert (try sanitize_filename(evil)) is .Err(P2pError.InvalidFilename { .. })
+    }
+}
+
+test "bad: decode_beacon rejects malformed, invalid-port, and pipe-injected UDP packets" {
+    assert (try decode_beacon(std.bytes.of_str("WRONG|a|b|1234|t").view_of())) is .Err(P2pError.BadBeacon { .. })
+    assert (try decode_beacon(std.bytes.of_str("BTP2D|a|b|0|t").view_of())) is .Err(P2pError.BadBeacon { .. })
+    assert (try decode_beacon(std.bytes.of_str("BTP2D|a|b|99999|t").view_of())) is .Err(P2pError.BadBeacon { .. })
+    assert (try decode_beacon(std.bytes.of_str("BTP2D||b|5000|t").view_of())) is .Err(P2pError.BadBeacon { .. })
+    assert (try encode_beacon(PeerBeacon { peer_id: "a|b", display_name: "ok", tcp_port: 5000u16, team_id: "t" })) is .Err(P2pError.BadBeacon { .. })
+}

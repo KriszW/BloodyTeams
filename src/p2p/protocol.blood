@@ -1,0 +1,248 @@
+/// Preview Feature 2 (Wire Protocol): Cross-platform binary P2P file transfer framing,
+/// SHA-256 chunk & file integrity verification, path-traversal filename sanitization,
+/// and UDP LAN peer discovery beacon codec.
+namespace bloodyteams.p2p
+
+pub const PROTOCOL_MAGIC_0: u8 = 0x42u8 // 'B'
+pub const PROTOCOL_MAGIC_1: u8 = 0x54u8 // 'T'
+pub const PROTOCOL_MAGIC_2: u8 = 0x50u8 // 'P'
+pub const PROTOCOL_MAGIC_3: u8 = 0x32u8 // '2'
+pub const PROTOCOL_VERSION: u8 = 1u8
+
+pub const CHUNK_SIZE: u64 = 32_768u64 // 32 KiB per verified chunk
+pub const MAX_FRAME_PAYLOAD: u64 = 131_072u64 // 128 KiB hard frame DoS cap
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 67_108_864u64 // 64 MiB default cap
+pub const FRAME_HEADER_LEN: u64 = 10u64 // 4 magic + 1 ver + 1 type + 4 payload_len
+
+/// Typed errors for P2P protocol framing, security validation, integrity, and transport.
+@derive(Eq, Show)
+pub enum P2pError {
+    BadMagic
+    UnsupportedVersion { version: u8 }
+    UnknownFrameType { kind: u8 }
+    FrameTooLarge { len: u64, max: u64 }
+    TruncatedFrame
+    InvalidFilename { name: str }
+    FileTooLarge { size: u64, max: u64 }
+    ChecksumMismatch { chunk_index: u64 }
+    FileHashMismatch
+    Rejected { reason: str }
+    BadBeacon { detail: str }
+    UnexpectedFrame { expected: str }
+    Io { detail: str }
+}
+
+/// Wire frame kinds carried by the `BTP2` stream protocol.
+@derive(Copy, Eq, Show)
+pub enum FrameKind {
+    Offer
+    Accept
+    Reject
+    Chunk
+    Ack
+    Complete
+    Error
+}
+
+pub fn FrameKind.to_byte(k: FrameKind) -> u8 {
+    match k {
+        .Offer => 1u8
+        .Accept => 2u8
+        .Reject => 3u8
+        .Chunk => 4u8
+        .Ack => 5u8
+        .Complete => 6u8
+        .Error => 7u8
+    }
+}
+
+pub fn FrameKind.from_byte(b: u8) -> FrameKind fails { P2pError } {
+    match b {
+        1u8 => .Offer
+        2u8 => .Accept
+        3u8 => .Reject
+        4u8 => .Chunk
+        5u8 => .Ack
+        6u8 => .Complete
+        7u8 => .Error
+        _ => fail P2pError.UnknownFrameType { kind: b }
+    }
+}
+
+/// Metadata sent in an `Offer` frame before streaming file chunks.
+@derive(Eq, Show, std.Json)
+pub struct FileOffer {
+    pub transfer_id: str
+    pub sender_name: str
+    pub filename: str
+    pub size_bytes: u64
+    pub total_chunks: u64
+    pub sha256_hex: str
+}
+
+/// A decoded framed binary message.
+@derive(Eq, Show)
+pub struct WireFrame {
+    pub kind: FrameKind
+    pub payload: Vec<u8>
+}
+
+/// LAN peer discovery beacon announced via UDP broadcast/multicast.
+@derive(Eq, Show)
+pub struct PeerBeacon {
+    pub peer_id: str
+    pub display_name: str
+    pub tcp_port: u16
+    pub team_id: str
+}
+
+/// Strictly validates and sanitizes a peer-supplied filename before touching disk.
+/// Rejects path traversal (`..`, `/`, `\`), Windows drive letters (`C:`), leading dots,
+/// NUL/control characters, and excessive lengths.
+pub fn sanitize_filename(raw: str) -> str fails { P2pError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 180u64 {
+        fail P2pError.InvalidFilename { name: raw.clone() }
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        fail P2pError.InvalidFilename { name: raw.clone() }
+    }
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains(":") {
+        fail P2pError.InvalidFilename { name: raw.clone() }
+    }
+    if trimmed.byte(0) == '.' {
+        fail P2pError.InvalidFilename { name: raw.clone() }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            fail P2pError.InvalidFilename { name: raw.clone() }
+        }
+    }
+    trimmed.clone()
+}
+
+/// Computes the lowercase 64-char SHA-256 hex digest of `data` using hardware-accelerated `std.crypto.sha256`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+/// Encodes a `WireFrame` into `BTP2` wire bytes (`[magic:4][ver:1][kind:1][len_be:4][payload:len]`).
+pub fn encode_frame(kind: FrameKind, payload: [u8]) -> Vec<u8> fails { P2pError } {
+    if payload.len > MAX_FRAME_PAYLOAD {
+        fail P2pError.FrameTooLarge { len: payload.len, max: MAX_FRAME_PAYLOAD }
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + payload.len)
+    out.push_byte(PROTOCOL_MAGIC_0)
+    out.push_byte(PROTOCOL_MAGIC_1)
+    out.push_byte(PROTOCOL_MAGIC_2)
+    out.push_byte(PROTOCOL_MAGIC_3)
+    out.push_byte(PROTOCOL_VERSION)
+    out.push_byte(kind.to_byte())
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates a 10-byte `BTP2` header and returns `(FrameKind, payload_len)`.
+pub fn decode_frame_header(hdr: [u8]) -> (FrameKind, u64) fails { P2pError } {
+    if hdr.len < FRAME_HEADER_LEN {
+        fail P2pError.TruncatedFrame
+    }
+    if hdr[0] != PROTOCOL_MAGIC_0
+        || hdr[1] != PROTOCOL_MAGIC_1
+        || hdr[2] != PROTOCOL_MAGIC_2
+        || hdr[3] != PROTOCOL_MAGIC_3 {
+        fail P2pError.BadMagic
+    }
+    if hdr[4] != PROTOCOL_VERSION {
+        fail P2pError.UnsupportedVersion { version: hdr[4] }
+    }
+    let kind = FrameKind.from_byte(hdr[5])?
+    let len: u64 = ((hdr[6].to_u64()) << 24u64)
+        | ((hdr[7].to_u64()) << 16u64)
+        | ((hdr[8].to_u64()) << 8u64)
+        | (hdr[9].to_u64())
+    if len > MAX_FRAME_PAYLOAD {
+        fail P2pError.FrameTooLarge { len, max: MAX_FRAME_PAYLOAD }
+    }
+    (kind, len)
+}
+
+/// Decodes a complete `BTP2` frame from an in-memory byte slice.
+pub fn decode_frame(raw: [u8]) -> WireFrame fails { P2pError } {
+    let (kind, payload_len) = decode_frame_header(raw)?
+    if raw.len < FRAME_HEADER_LEN + payload_len {
+        fail P2pError.TruncatedFrame
+    }
+    let payload = raw[FRAME_HEADER_LEN..(FRAME_HEADER_LEN + payload_len)].to_vec()
+    WireFrame { kind, payload: move payload }
+}
+
+/// Encodes a verified chunk payload: `[chunk_index_be:8][sha256:32][data:...]`.
+pub fn encode_chunk_payload(chunk_index: u64, data: [u8]) -> Vec<u8> {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(40u64 + data.len)
+    out.push_u64_be(chunk_index)
+    out.push_bytes(digest)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and cryptographically verifies a chunk payload's SHA-256 digest.
+pub fn decode_and_verify_chunk(payload: [u8]) -> (u64, Vec<u8>) fails { P2pError } {
+    if payload.len < 40u64 {
+        fail P2pError.TruncatedFrame
+    }
+    let idx: u64 = ((payload[0].to_u64()) << 56u64)
+        | ((payload[1].to_u64()) << 48u64)
+        | ((payload[2].to_u64()) << 40u64)
+        | ((payload[3].to_u64()) << 32u64)
+        | ((payload[4].to_u64()) << 24u64)
+        | ((payload[5].to_u64()) << 16u64)
+        | ((payload[6].to_u64()) << 8u64)
+        | (payload[7].to_u64())
+    let data = payload[40u64..payload.len]
+    let computed = std.crypto.sha256(data)
+    for i in 0..32u64 {
+        if payload[8u64 + i] != computed[i] {
+            fail P2pError.ChecksumMismatch { chunk_index: idx }
+        }
+    }
+    (idx, data.to_vec())
+}
+
+/// Encodes a UDP LAN peer discovery beacon (`BTP2D|<peer_id>|<name>|<port>|<team_id>`).
+pub fn encode_beacon(b: PeerBeacon) -> Vec<u8> fails { P2pError } {
+    if b.peer_id.is_empty() || b.peer_id.contains("|") || b.display_name.contains("|") || b.team_id.contains("|") || b.tcp_port == 0u16 {
+        fail P2pError.BadBeacon { detail: "invalid beacon fields" }
+    }
+    let text = "BTP2D|${b.peer_id}|${b.display_name}|${b.tcp_port}|${b.team_id}"
+    std.bytes.of_str(text)
+}
+
+/// Decodes and validates a UDP LAN peer discovery beacon packet.
+pub fn decode_beacon(raw: [u8]) -> PeerBeacon fails { P2pError } {
+    if raw.len > 512u64 {
+        fail P2pError.BadBeacon { detail: "beacon too large" }
+    }
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail P2pError.BadBeacon { detail: "invalid utf-8" } }
+    let parts = text.split("|")
+    if parts.len() != 5u64 || parts[0] != "BTP2D" {
+        fail P2pError.BadBeacon { detail: "bad beacon header" }
+    }
+    if parts[1].is_empty() || parts[2].is_empty() {
+        fail P2pError.BadBeacon { detail: "empty peer identity" }
+    }
+    let port_u64: u64 = std.num.parse_u64(parts[3]) catch { _ => fail P2pError.BadBeacon { detail: "invalid port" } }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail P2pError.BadBeacon { detail: "port out of range" }
+    }
+    PeerBeacon {
+        peer_id: parts[1].clone()
+        display_name: parts[2].clone()
+        tcp_port: port_u64.to_u16()
+        team_id: parts[4].clone()
+    }
+}

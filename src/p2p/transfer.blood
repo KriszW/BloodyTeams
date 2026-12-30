@@ -1,0 +1,254 @@
+/// Preview Feature 2 (Transport): Real cross-platform TCP P2P file sender & receiver
+/// over `std.sys.Net` (POSIX + Winsock2) + peer registry and transfer state models.
+namespace bloodyteams.p2p
+
+/// Discovered LAN peer participating in BloodyTeams P2P file sharing.
+@derive(Eq, Show)
+pub struct PeerEntry {
+    pub peer_id: str
+    pub display_name: str
+    pub address: str
+    pub tcp_port: u16
+    pub team_id: str
+    pub online: bool = true
+}
+
+/// Lifecycle state of a P2P file transfer shown in the UI P2P Drawer.
+@derive(Copy, Eq, Show)
+pub enum TransferStatus {
+    Offered
+    Transferring
+    Verified
+    Rejected
+    Failed
+}
+
+pub fn TransferStatus.label(s: TransferStatus) -> str {
+    match s {
+        .Offered => "PENDING"
+        .Transferring => "SENDING"
+        .Verified => "VERIFIED SHA-256"
+        .Rejected => "REJECTED"
+        .Failed => "FAILED"
+    }
+}
+
+/// Transfer entry displayed in BloodyTeams's P2P File Sharing Drawer.
+@derive(Eq, Show)
+pub struct TransferItem {
+    pub id: str
+    pub filename: str
+    pub peer_name: str
+    pub size_bytes: u64
+    pub bytes_done: u64
+    pub sha256_short: str
+    pub incoming: bool
+    pub status: TransferStatus
+    pub error_detail: str = ""
+}
+
+/// Verified file received from a peer over TCP.
+@derive(Eq, Show)
+pub struct ReceivedFile {
+    pub offer: FileOffer
+    pub safe_filename: str
+    pub bytes: Vec<u8>
+}
+
+/// Reads exactly `want` bytes from `fd`, failing `TruncatedFrame` on premature EOF.
+priv fn recv_exact(fd: std.os.Fd, want: u64) -> Vec<u8> needs { std.sys.Net } fails { P2pError } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let rem = want - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, rem) catch { e =>
+            fail P2pError.Io { detail: "$e" }
+        }
+        if got == 0u64 {
+            fail P2pError.TruncatedFrame
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Reads one complete `BTP2` wire frame from a TCP socket.
+pub fn read_frame(fd: std.os.Fd) -> WireFrame needs { std.sys.Net } fails { P2pError } {
+    let hdr = recv_exact(fd, FRAME_HEADER_LEN)?
+    let (kind, payload_len) = decode_frame_header(hdr.view_of())?
+    let payload = if payload_len == 0u64 { [] } else { recv_exact(fd, payload_len)? }
+    WireFrame { kind, payload: move payload }
+}
+
+/// Writes one `BTP2` wire frame to a TCP socket.
+pub fn write_frame(fd: std.os.Fd, kind: FrameKind, payload: [u8]) needs { std.sys.Net } fails { P2pError } {
+    let encoded = encode_frame(kind, payload)?
+    std.sys.Net.send(fd, encoded.view_of()) catch { e =>
+        fail P2pError.Io { detail: "$e" }
+    }
+}
+
+/// Sends a file directly to a peer TCP address (`127.0.0.1:<port>` or LAN IPv4),
+/// performing Offer -> Accept handshake, 32 KiB SHA-256 verified chunking, and Complete verification.
+pub fn send_file_tcp(
+    addr: std.sys.SocketAddr,
+    transfer_id: str,
+    sender_name: str,
+    raw_filename: str,
+    data: [u8],
+) -> FileOffer needs { std.sys.Net } fails { P2pError } {
+    let safe_name = sanitize_filename(raw_filename)?
+    if data.len > DEFAULT_MAX_FILE_BYTES {
+        fail P2pError.FileTooLarge { size: data.len, max: DEFAULT_MAX_FILE_BYTES }
+    }
+    let total_chunks = if data.len == 0u64 { 0u64 } else { (data.len + CHUNK_SIZE - 1u64) / CHUNK_SIZE }
+    let offer = FileOffer {
+        transfer_id: transfer_id.clone()
+        sender_name: sender_name.clone()
+        filename: move safe_name
+        size_bytes: data.len
+        total_chunks
+        sha256_hex: sha256_hex(data)
+    }
+
+    let fd = std.sys.Net.connect(addr, .None) catch { e =>
+        fail P2pError.Io { detail: "$e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    // 1. Send Offer
+    let offer_json = std.json.encode<FileOffer>(offer)
+    write_frame(fd, .Offer, std.bytes.of_str(offer_json).view_of())?
+
+    // 2. Wait for Accept / Reject
+    let reply = read_frame(fd)?
+    match reply.kind {
+        .Accept => ()
+        .Reject => {
+            let reason = std.text.from_utf8_slice(reply.payload.view_of()) ?? "peer rejected transfer"
+            fail P2pError.Rejected { reason: move reason }
+        }
+        _ => fail P2pError.UnexpectedFrame { expected: "Accept" }
+    }
+
+    // 3. Stream verified chunks
+    let offset: u64 = 0u64
+    let chunk_idx: u64 = 0u64
+    while offset < data.len {
+        let end = std.num.min<u64>(offset + CHUNK_SIZE, data.len)
+        let chunk_payload = encode_chunk_payload(chunk_idx, data[offset..end])
+        write_frame(fd, .Chunk, chunk_payload.view_of())?
+        let ack = read_frame(fd)?
+        match ack.kind {
+            .Ack => ()
+            .Error => {
+                let reason = std.text.from_utf8_slice(ack.payload.view_of()) ?? "chunk error"
+                fail P2pError.Rejected { reason: move reason }
+            }
+            _ => fail P2pError.UnexpectedFrame { expected: "Ack" }
+        }
+        offset = end
+        chunk_idx += 1
+    }
+
+    // 4. Send Complete and await final Ack
+    write_frame(fd, .Complete, std.bytes.of_str(offer.sha256_hex).view_of())?
+    let done_ack = read_frame(fd)?
+    match done_ack.kind {
+        .Ack => offer
+        .Error => {
+            let reason = std.text.from_utf8_slice(done_ack.payload.view_of()) ?? "verification failed"
+            fail P2pError.Rejected { reason: move reason }
+        }
+        _ => fail P2pError.UnexpectedFrame { expected: "Ack" }
+    }
+}
+
+/// Accepts one inbound P2P TCP connection on `listener`, validates filename & size policy,
+/// verifies every chunk's SHA-256 and the final whole-file SHA-256, and returns the received bytes.
+pub fn receive_file_tcp(
+    listener: std.os.Fd,
+    max_file_bytes: u64,
+    accept: bool,
+) -> ReceivedFile needs { std.sys.Net } fails { P2pError } {
+    let conn = std.sys.Net.accept(listener) catch { e =>
+        fail P2pError.Io { detail: "$e" }
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    // 1. Read Offer
+    let offer_frame = read_frame(conn)?
+    if offer_frame.kind != .Offer {
+        fail P2pError.UnexpectedFrame { expected: "Offer" }
+    }
+    let offer_str = std.text.from_utf8_slice(offer_frame.payload.view_of()) catch { _ =>
+        fail P2pError.UnexpectedFrame { expected: "UTF-8 Offer JSON" }
+    }
+    let offer = std.json.decode<FileOffer>(offer_str) catch { _ =>
+        fail P2pError.UnexpectedFrame { expected: "Valid FileOffer JSON" }
+    }
+
+    // 2. Enforce filename safety, size cap, and user consent
+    let safe_name = sanitize_filename(offer.filename) catch { e => {
+        let _: Option<()> = try write_frame(conn, .Reject, std.bytes.of_str("invalid filename").view_of())
+        fail e
+    } }
+    if offer.size_bytes > max_file_bytes {
+        let _: Option<()> = try write_frame(conn, .Reject, std.bytes.of_str("file exceeds size limit").view_of())
+        fail P2pError.FileTooLarge { size: offer.size_bytes, max: max_file_bytes }
+    }
+    if !accept {
+        write_frame(conn, .Reject, std.bytes.of_str("declined by user").view_of())?
+        fail P2pError.Rejected { reason: "declined by user" }
+    }
+
+    write_frame(conn, .Accept, [])?
+
+    // 3. Receive & verify chunks
+    let assembled = std.bytes.Bytes.with_capacity(offer.size_bytes)
+    let expected_idx: u64 = 0u64
+    loop {
+        let f = read_frame(conn)?
+        match f.kind {
+            .Chunk => {
+                let (idx, chunk_data) = decode_and_verify_chunk(f.payload.view_of()) catch { e => {
+                    let _: Option<()> = try write_frame(conn, .Error, std.bytes.of_str("chunk checksum mismatch").view_of())
+                    fail e
+                } }
+                if idx != expected_idx {
+                    let _: Option<()> = try write_frame(conn, .Error, std.bytes.of_str("out of order chunk").view_of())
+                    fail P2pError.ChecksumMismatch { chunk_index: idx }
+                }
+                if assembled.len() + chunk_data.len() > max_file_bytes {
+                    let _: Option<()> = try write_frame(conn, .Error, std.bytes.of_str("size overflow").view_of())
+                    fail P2pError.FileTooLarge { size: assembled.len() + chunk_data.len(), max: max_file_bytes }
+                }
+                assembled.push_bytes(chunk_data.view_of())
+                expected_idx += 1
+                write_frame(conn, .Ack, [])?
+            }
+            .Complete => {
+                let bytes = std.bytes.Bytes.into_vec(move assembled)
+                let final_hash = sha256_hex(bytes.view_of())
+                if final_hash != offer.sha256_hex || bytes.len() != offer.size_bytes {
+                    let _: Option<()> = try write_frame(conn, .Error, std.bytes.of_str("final hash mismatch").view_of())
+                    fail P2pError.FileHashMismatch
+                }
+                write_frame(conn, .Ack, [])?
+                return ReceivedFile {
+                    offer: move offer
+                    safe_filename: move safe_name
+                    bytes: move bytes
+                }
+            }
+            _ => fail P2pError.UnexpectedFrame { expected: "Chunk or Complete" }
+        }
+    }
+}
+
+/// Default synthetic LAN peers shown in the P2P preview drawer alongside live discovered peers.
+pub fn sample_lan_peers() -> Vec<PeerEntry> {
+    [
+        PeerEntry { peer_id: "peer-maya", display_name: "Maya Lin (LAN)", address: "127.0.0.1", tcp_port: 49201u16, team_id: "team-core", online: true },
+        PeerEntry { peer_id: "peer-devon", display_name: "Devon Brooks (LAN)", address: "127.0.0.1", tcp_port: 49202u16, team_id: "team-sec", online: true },
+        PeerEntry { peer_id: "peer-sora", display_name: "Sora Patel (LAN)", address: "127.0.0.1", tcp_port: 49203u16, team_id: "team-core", online: true },
+    ]
+}
