@@ -52,6 +52,35 @@ priv fn register_vim_bindings(s: AppState, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods { cmd: true }, .VimKey { ch: 117u32, ctrl: true, cmd: false }) // Ctrl+u
 }
 
+priv fn ui_reaction_label(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "like" | "yes" => "+1"
+        "heart" => "Heart"
+        "laugh" => "Haha"
+        "surprised" => "Wow"
+        "sad" => "Sad"
+        "angry" => "Angry"
+        "fire" => "Fire"
+        "rocket" => "Rocket"
+        "eyes" => "Eyes"
+        _ => key.clone()
+    }
+}
+
+priv fn ui_channel_label(ch: bloodyteams.model.Channel) -> str {
+    let base = match ch.kind {
+        .Standard => "# ${ch.display_name}"
+        .Private => "# ${ch.display_name} [priv]"
+        .Shared => "# ${ch.display_name} [ext]"
+    }
+    if ch.unread_count > 0u64 {
+        "$base (${ch.unread_count})"
+    } else {
+        base
+    }
+}
+
 /// Far-left Discord-style Server Rail listing Teams as server badges + utility buttons.
 priv fn draw_server_rail(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
     v.col("rail", ui.Box { w: .Fixed { pt: 76.0 }, h: .Fill, gap: 8.0, align: .Center, style: st.rail }) { mut v =>
@@ -65,12 +94,7 @@ priv fn draw_server_rail(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
                 let team = s.teams[i]
                 let active = i == s.selected_team
                 let btn_st = if active { st.server_btn_active } else { st.server_btn }
-                let label = if team.unread_count > 0u64 {
-                    "${team.initials} (${team.unread_count})"
-                } else {
-                    team.initials.clone()
-                }
-                v.button_box("team-$i", label, .Fixed { pt: 54.0 }, .Fixed { pt: 46.0 }, btn_st, .SelectTeam { idx: i })
+                v.button_box("team-$i", team.initials.clone(), .Fixed { pt: 54.0 }, .Fixed { pt: 46.0 }, btn_st, .SelectTeam { idx: i })
             }
         }
 
@@ -109,12 +133,7 @@ priv fn draw_channel_sidebar(s: AppState, c: CrimsonColors, st: UiStyles, mut v:
                 let ch = chans[i]
                 let active = i == s.selected_channel
                 let row_st = if active { st.channel_row_active } else { st.channel_row }
-                let prefix = ch.kind.prefix()
-                let title = if ch.unread_count > 0u64 {
-                    "$prefix ${ch.display_name} [${ch.unread_count}]"
-                } else {
-                    "$prefix ${ch.display_name}"
-                }
+                let title = ui_channel_label(ch)
                 v.button_box("chan-$i", title, .Fill, .Fixed { pt: 34.0 }, row_st, .SelectChannel { idx: i })
             }
         }
@@ -149,8 +168,16 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
         // Top header row: Importance pill + Post Subject title
         v.row("head-$idx", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             match p.importance {
-                .High => v.text("imp-$idx", "HIGH", st.badge_high)
-                .Urgent => v.text("imp-$idx", "URGENT", st.badge_urgent)
+                .High => {
+                    v.row("imp-pill-$idx", ui.Box { w: .Hug, style: st.badge_high }) { mut v =>
+                        v.text("imp-$idx", "HIGH", st.badge_high)
+                    }
+                }
+                .Urgent => {
+                    v.row("imp-pill-$idx", ui.Box { w: .Hug, style: st.badge_urgent }) { mut v =>
+                        v.text("imp-$idx", "URGENT", st.badge_urgent)
+                    }
+                }
                 .Normal => ()
             }
             let heading = if p.subject.is_empty() { "Channel Post" } else { p.subject.clone() }
@@ -179,7 +206,9 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
                     } else {
                         ""
                     }
-                    v.text("att-$idx-$ai", "📎 ${att.name}$size_lbl", st.badge_p2p)
+                    v.row("att-pill-$idx-$ai", ui.Box { w: .Hug, style: st.badge_p2p }) { mut v =>
+                        v.text("att-$idx-$ai", "FILE: ${att.name}$size_lbl", st.badge_p2p)
+                    }
                 }
             }
         }
@@ -192,7 +221,7 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
                     let r = p.reactions[ri]
                     if r.key == "like" { has_like = true }
                     let r_st = if r.reacted_by_me { st.btn_pill_active } else { st.btn_pill }
-                    let glyph = bloodyteams.model.reaction_glyph(r.key)
+                    let glyph = ui_reaction_label(r.key)
                     v.button_box(
                         "react-$idx-${r.key}",
                         "$glyph ${r.count}",
@@ -205,7 +234,7 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
                 if !has_like {
                     v.button_box(
                         "react-$idx-like",
-                        "👍 +1",
+                        "+1 Like",
                         .Hug,
                         .Fixed { pt: 28.0 },
                         st.btn_pill,
@@ -216,9 +245,9 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
                 v.spacer("sp-$idx", .Fill, .Fixed { pt: 1.0 })
 
                 let thread_lbl = if p.replies.len() == 1u64 {
-                    "💬 1 reply · Open Thread"
+                    "1 reply · Open Thread"
                 } else {
-                    "💬 ${p.replies.len()} replies · Open Thread"
+                    "${p.replies.len()} replies · Open Thread"
                 }
                 v.button_box("open-thread-$idx", thread_lbl, .Hug, .Fixed { pt: 28.0 }, st.btn_ghost, .OpenThread { idx })
 
@@ -233,7 +262,14 @@ priv fn draw_post_card(s: AppState, st: UiStyles, idx: u64, p: bloodyteams.model
 /// Center column: Channel Header + Error Banner + New Post Composer + Scrollable Post Feed + Vim Status Bar.
 priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.View<Msg>) {
     let (ch_title, ch_desc) = match s.current_channel() {
-        .Some(ch) => ("${ch.kind.prefix()} ${ch.display_name}", ch.description.clone())
+        .Some(ch) => {
+            let tag = match ch.kind {
+                .Standard => "# ${ch.display_name}"
+                .Private => "# ${ch.display_name} [private]"
+                .Shared => "# ${ch.display_name} [shared]"
+            }
+            (tag, ch.description.clone())
+        }
         .None => ("No Channel Selected", "Pick a Team and Channel from the sidebar")
     }
     let posts = s.active_posts()
@@ -256,7 +292,7 @@ priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.Vi
         if !s.error_banner.is_empty() {
             v.row("error-banner", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
                 v.row("error-box", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st.error_banner }) { mut v =>
-                    v.text("error-text", "⚠ ${s.error_banner}", st.text_body)
+                    v.text("error-text", "[!] ${s.error_banner}", st.text_body)
                     v.spacer("err-sp", .Fill, .Fixed { pt: 1.0 })
                     v.button_box("btn-dismiss-error", "Dismiss", .Hug, .Fixed { pt: 26.0 }, st.btn_ghost, .DismissError)
                 }
@@ -316,7 +352,9 @@ priv fn draw_post_feed(s: AppState, c: CrimsonColors, st: UiStyles, mut v: ui.Vi
             font: ui.Font { scale: 0.85, face: ui.FACE_BOLD }
         })
         v.row("vim-bar", ui.Box { w: .Fill, gap: 10.0, align: .Center, style: st.vim_bar }) { mut v =>
-            v.text("vim-mode", s.vim.mode.badge(), mode_pill_st)
+            v.row("vim-mode-pill", ui.Box { w: .Hug, style: mode_pill_st }) { mut v =>
+                v.text("vim-mode", s.vim.mode.badge(), mode_pill_st)
+            }
             v.text("vim-pane", s.vim.pane.label(), st.text_mono)
             let pending_str = s.vim.pending_display()
             if !pending_str.is_empty() {
@@ -417,7 +455,9 @@ priv fn draw_right_drawer(s: AppState, st: UiStyles, mut v: ui.View<Msg>) {
                         v.col("xfer-$ti", ui.Box { w: .Fill, gap: 3.0, style: st.reply_card }) { mut v =>
                             v.text("xfer-name-$ti", tr.filename, st.text_post_subject)
                             v.text("xfer-meta-$ti", "${tr.peer_name} · ${bloodyteams.model.format_bytes(tr.size_bytes)}", st.text_muted)
-                            v.text("xfer-hash-$ti", "${tr.status.label()} · ${tr.sha256_short}", st.badge_p2p)
+                            v.row("xfer-pill-$ti", ui.Box { w: .Hug, style: st.badge_p2p }) { mut v =>
+                                v.text("xfer-hash-$ti", "${tr.status.label()} · ${tr.sha256_short}", st.badge_p2p)
+                            }
                         }
                     }
                 }
