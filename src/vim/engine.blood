@@ -1,0 +1,469 @@
+/// Preview Feature 1: Modal Vim motions, multi-key chords, count prefixes,
+/// and ex-style command-line parser designed for Discord-style Teams navigation.
+namespace bloodyteams.vim
+
+/// Active Vim interaction mode.
+@derive(Copy, Eq, Show)
+pub enum VimMode {
+    Normal
+    Insert
+    Command
+    Search
+    Visual
+}
+
+/// Short uppercase mode pill label for the crimson status bar.
+pub fn VimMode.badge(m: VimMode) -> str {
+    match m {
+        .Normal => "NORMAL"
+        .Insert => "INSERT"
+        .Command => "COMMAND"
+        .Search => "SEARCH"
+        .Visual => "VISUAL"
+    }
+}
+
+/// Logical focus panes arranged left-to-right matching the Discord-style layout.
+@derive(Copy, Eq, Show)
+pub enum FocusPane {
+    ServerRail
+    ChannelList
+    PostFeed
+    ThreadDrawer
+}
+
+/// Moves focus left (-1) or right (+1) across the layout panes, clamping at edges.
+pub fn FocusPane.step(p: FocusPane, dir: i64, thread_open: bool) -> FocusPane {
+    let idx: i64 = match p {
+        .ServerRail => 0i64
+        .ChannelList => 1i64
+        .PostFeed => 2i64
+        .ThreadDrawer => 3i64
+    }
+    let max_idx: i64 = if thread_open { 3i64 } else { 2i64 }
+    let next = std.num.clamp<i64>(idx + dir, 0i64, max_idx)
+    match next {
+        0i64 => .ServerRail
+        1i64 => .ChannelList
+        2i64 => .PostFeed
+        _ => .ThreadDrawer
+    }
+}
+
+pub fn FocusPane.label(p: FocusPane) -> str {
+    match p {
+        .ServerRail => "TEAMS"
+        .ChannelList => "CHANNELS"
+        .PostFeed => "FEED"
+        .ThreadDrawer => "THREAD"
+    }
+}
+
+/// Multi-key chord prefix state waiting for its completing keystroke.
+@derive(Copy, Eq, Show)
+pub enum PendingChord {
+    None
+    G
+    Y
+    OpenBracket
+    CloseBracket
+}
+
+/// Parsed ex-style `:command` executed from `VimMode.Command`.
+@derive(Eq, Show)
+pub enum VimCommand {
+    SwitchTeam { query: str }
+    SwitchChannel { query: str }
+    NewPost { subject: str }
+    Search { query: str }
+    SetStatus { status: bloodyteams.model.PresenceStatus }
+    OpenP2p
+    ToggleHelp
+    Refresh
+    Quit
+    Unknown { raw: str }
+}
+
+/// Pure action emitted by `VimEngine.handle_key` for the UI controller to apply.
+@derive(Eq, Show)
+pub enum VimAction {
+    Noop
+    Pending
+    ModeChanged { mode: VimMode }
+    MoveSelection { delta: i64 }
+    JumpTop
+    JumpBottom
+    JumpToIndex { one_based: u64 }
+    HalfPageDown
+    HalfPageUp
+    FocusPaneMove { dir: i64 }
+    NextChannel
+    PrevChannel
+    NextTeam
+    PrevTeam
+    NextUnread
+    PrevUnread
+    OpenSelected
+    FocusComposer
+    StartNewPost
+    StartReply
+    ToggleLike
+    YankSelected
+    ToggleVisualSelect
+    OpenSearch
+    OpenCommandBar
+    ToggleHelp
+    ToggleP2pDrawer
+    CloseOverlay
+    ExecuteCommand { cmd: VimCommand }
+    InvalidChord { seq: str }
+}
+
+/// Documentation entry for the interactive `?` Shortcuts Cheat Sheet overlay.
+@derive(Eq, Show)
+pub struct ShortcutDoc {
+    pub keys: str
+    pub category: str
+    pub description: str
+}
+
+/// Maximum accepted count prefix (prevents integer overflow traps on long digit runs).
+pub const MAX_VIM_COUNT: u64 = 10_000u64
+
+/// Stateful modal Vim controller.
+@derive(Eq, Show)
+pub struct VimEngine {
+    pub enabled: bool = true
+    pub mode: VimMode = VimMode.Normal
+    pub pane: FocusPane = FocusPane.PostFeed
+    pub pending: PendingChord = PendingChord.None
+    pub count: u64 = 0u64
+    pub command_buf: str = ""
+    pub yank_register: str = ""
+    pub last_status: str = "Vim NORMAL ready (? for shortcuts)"
+}
+
+pub fn VimEngine.new() -> VimEngine {
+    VimEngine {}
+}
+
+/// Returns the effective repeat count (defaults to 1 when no numeric prefix was entered).
+pub fn VimEngine.effective_count(e: VimEngine) -> u64 {
+    if e.count == 0u64 { 1u64 } else { e.count }
+}
+
+/// Clears pending chord and numeric count prefix.
+pub fn VimEngine.clear_pending(mut e: VimEngine) {
+    e.pending = .None
+    e.count = 0u64
+}
+
+/// Returns a display string for the pending sequence (e.g. `3g`, `[`, `5`).
+pub fn VimEngine.pending_display(e: VimEngine) -> str {
+    let out = ""
+    if e.count > 0u64 { out.push("${e.count}") }
+    match e.pending {
+        .None => ()
+        .G => out.push("g")
+        .Y => out.push("y")
+        .OpenBracket => out.push("[")
+        .CloseBracket => out.push("]")
+    }
+    out
+}
+
+/// Transitions cleanly back to Normal mode and clears any partial chord/command buffer.
+pub fn VimEngine.enter_normal(mut e: VimEngine) {
+    e.mode = .Normal
+    e.clear_pending()
+    e.command_buf = ""
+    e.last_status = "-- NORMAL --"
+}
+
+/// Transitions into Insert mode (composer / text field focused).
+pub fn VimEngine.enter_insert(mut e: VimEngine) {
+    e.mode = .Insert
+    e.clear_pending()
+    e.last_status = "-- INSERT --"
+}
+
+/// Parses an ex-style command string (with or without leading `:`).
+pub fn parse_command(raw: str) -> VimCommand {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with(":") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() { return .Unknown { raw: "" } }
+
+    let (verb_raw, arg) = match try body.find(" ") {
+        .Ok(pos) => (body[0..pos].trim().clone(), body[(pos + 1)..body.len()].trim().clone())
+        .Err(_) => (body.clone(), "")
+    }
+    let verb = std.text.ascii_lower_str(verb_raw)
+    match verb {
+        "team" | "t" | "server" => {
+            if arg.is_empty() { .Unknown { raw: body.clone() } } else { .SwitchTeam { query: move arg } }
+        }
+        "ch" | "c" | "channel" => {
+            if arg.is_empty() { .Unknown { raw: body.clone() } } else { .SwitchChannel { query: move arg } }
+        }
+        "post" | "p" | "new" => .NewPost { subject: move arg }
+        "search" | "s" | "find" => .Search { query: move arg }
+        "status" | "presence" => {
+            if arg.is_empty() {
+                .Unknown { raw: body.clone() }
+            } else {
+                let lower_arg = std.text.ascii_lower_str(arg)
+                let st = match lower_arg {
+                    "avail" | "available" | "online" => bloodyteams.model.PresenceStatus.Available
+                    "busy" => bloodyteams.model.PresenceStatus.Busy
+                    "dnd" | "donotdisturb" => bloodyteams.model.PresenceStatus.DoNotDisturb
+                    "brb" | "berightback" => bloodyteams.model.PresenceStatus.BeRightBack
+                    "away" => bloodyteams.model.PresenceStatus.Away
+                    "offline" => bloodyteams.model.PresenceStatus.Offline
+                    _ => return .Unknown { raw: body.clone() }
+                }
+                .SetStatus { status: st }
+            }
+        }
+        "p2p" | "share" | "files" => .OpenP2p
+        "help" | "h" | "?" => .ToggleHelp
+        "sync" | "refresh" | "r" => .Refresh
+        "q" | "quit" | "exit" => .Quit
+        _ => .Unknown { raw: body.clone() }
+    }
+}
+
+/// Processes a single character keystroke (`ch`) with optional `ctrl`/`cmd` modifier flags.
+/// Returns the semantic `VimAction` to execute in the app controller.
+pub fn VimEngine.handle_char(mut e: VimEngine, ch: u32, ctrl: bool, cmd: bool) -> VimAction {
+    // Escape (0x1B) always returns to Normal / closes overlays
+    if ch == 27u32 {
+        let was_non_normal = e.mode != .Normal
+        e.enter_normal()
+        if was_non_normal {
+            return .CloseOverlay
+        }
+        return .CloseOverlay
+    }
+
+    // Global desktop shortcuts (Ctrl/Cmd+K -> Fuzzy Search, Ctrl/Cmd+P -> P2P Drawer)
+    if (ctrl || cmd) && (ch == 107u32 || ch == 75u32) {
+        e.mode = .Search
+        e.clear_pending()
+        e.last_status = "-- SEARCH --"
+        return .OpenSearch
+    }
+    if (ctrl || cmd) && (ch == 112u32 || ch == 80u32) {
+        e.clear_pending()
+        return .ToggleP2pDrawer
+    }
+
+    if !e.enabled { return .Noop }
+
+    // Insert / Search / Command modes let text fields handle normal characters
+    if e.mode == .Insert || e.mode == .Search {
+        return .Noop
+    }
+    if e.mode == .Command {
+        if ch == 13u32 || ch == 10u32 {
+            let cmd_parsed = parse_command(e.command_buf)
+            e.enter_normal()
+            return .ExecuteCommand { cmd: move cmd_parsed }
+        }
+        return .Noop
+    }
+
+    // Ctrl+d / Ctrl+u half-page scrolling in Normal / Visual mode
+    if ctrl && ch == 100u32 {
+        e.clear_pending()
+        return .HalfPageDown
+    }
+    if ctrl && ch == 117u32 {
+        e.clear_pending()
+        return .HalfPageUp
+    }
+    // Ctrl+h / Ctrl+l pane focus moves
+    if ctrl && ch == 104u32 {
+        e.clear_pending()
+        return .FocusPaneMove { dir: -1i64 }
+    }
+    if ctrl && ch == 108u32 {
+        e.clear_pending()
+        return .FocusPaneMove { dir: 1i64 }
+    }
+
+    // Complete pending two-key chords first
+    match e.pending {
+        .G => {
+            e.clear_pending()
+            if ch == 103u32 { return .JumpTop } // gg
+            e.last_status = "Unknown chord: g?"
+            return .InvalidChord { seq: "g?" }
+        }
+        .Y => {
+            e.clear_pending()
+            if ch == 121u32 { return .YankSelected } // yy
+            e.last_status = "Unknown chord: y?"
+            return .InvalidChord { seq: "y?" }
+        }
+        .OpenBracket => {
+            e.clear_pending()
+            if ch == 99u32 { return .PrevChannel } // [c
+            if ch == 116u32 { return .PrevTeam }    // [t
+            if ch == 117u32 { return .PrevUnread }  // [u
+            e.last_status = "Unknown chord: [?"
+            return .InvalidChord { seq: "[?" }
+        }
+        .CloseBracket => {
+            e.clear_pending()
+            if ch == 99u32 { return .NextChannel } // ]c
+            if ch == 116u32 { return .NextTeam }    // ]t
+            if ch == 117u32 { return .NextUnread }  // ]u
+            e.last_status = "Unknown chord: ]?"
+            return .InvalidChord { seq: "]?" }
+        }
+        .None => ()
+    }
+
+    // Numeric count prefix ('1'-'9', or '0' when a count has already started)
+    if ch >= 49u32 && ch <= 57u32 {
+        let digit = (ch - 48u32).to_u64()
+        let next = if e.count > MAX_VIM_COUNT / 10u64 { MAX_VIM_COUNT } else { e.count * 10u64 + digit }
+        e.count = std.num.min<u64>(next, MAX_VIM_COUNT)
+        return .Pending
+    }
+    if ch == 48u32 && e.count > 0u64 {
+        let next = if e.count > MAX_VIM_COUNT / 10u64 { MAX_VIM_COUNT } else { e.count * 10u64 }
+        e.count = std.num.min<u64>(next, MAX_VIM_COUNT)
+        return .Pending
+    }
+
+    let n = e.effective_count()
+    let had_count = e.count > 0u64
+
+    match ch {
+        // j -> down
+        106u32 => {
+            e.clear_pending()
+            .MoveSelection { delta: n.to_i64() }
+        }
+        // k -> up
+        107u32 => {
+            e.clear_pending()
+            .MoveSelection { delta: -(n.to_i64()) }
+        }
+        // h -> focus pane left
+        104u32 => {
+            e.clear_pending()
+            .FocusPaneMove { dir: -1i64 }
+        }
+        // l -> focus pane right
+        108u32 => {
+            e.clear_pending()
+            .FocusPaneMove { dir: 1i64 }
+        }
+        // g -> start gg chord
+        103u32 => {
+            e.pending = .G
+            .Pending
+        }
+        // G -> jump to line N (if count given) or bottom
+        71u32 => {
+            e.clear_pending()
+            if had_count { .JumpToIndex { one_based: n } } else { .JumpBottom }
+        }
+        // y -> start yy yank chord
+        121u32 => {
+            e.pending = .Y
+            .Pending
+        }
+        // [ and ] -> channel/team/unread bracket navigation
+        91u32 => {
+            e.pending = .OpenBracket
+            .Pending
+        }
+        93u32 => {
+            e.pending = .CloseBracket
+            .Pending
+        }
+        // Enter or o -> open selected post thread / activate item
+        13u32 | 111u32 => {
+            e.clear_pending()
+            .OpenSelected
+        }
+        // i or a -> enter insert mode & focus active composer
+        105u32 | 97u32 => {
+            e.enter_insert()
+            .FocusComposer
+        }
+        // n -> open new post composer in insert mode
+        110u32 => {
+            e.enter_insert()
+            .StartNewPost
+        }
+        // r -> reply to selected post in insert mode
+        114u32 => {
+            e.enter_insert()
+            .StartReply
+        }
+        // L or + -> toggle quick-like reaction on selected post
+        76u32 | 43u32 => {
+            e.clear_pending()
+            .ToggleLike
+        }
+        // v -> toggle visual selection mode
+        118u32 => {
+            e.clear_pending()
+            e.mode = if e.mode == .Visual { .Normal } else { .Visual }
+            e.last_status = "-- ${e.mode.badge()} --"
+            .ToggleVisualSelect
+        }
+        // / -> open universal fuzzy search
+        47u32 => {
+            e.clear_pending()
+            e.mode = .Search
+            e.last_status = "-- SEARCH --"
+            .OpenSearch
+        }
+        // : -> open Vim command bar
+        58u32 => {
+            e.clear_pending()
+            e.mode = .Command
+            e.command_buf = ""
+            e.last_status = ":"
+            .OpenCommandBar
+        }
+        // ? -> toggle shortcuts cheat sheet
+        63u32 => {
+            e.clear_pending()
+            .ToggleHelp
+        }
+        _ => {
+            e.clear_pending()
+            .Noop
+        }
+    }
+}
+
+/// Complete catalog of Vim motions and desktop shortcuts displayed in the `?` overlay.
+pub fn shortcut_catalog() -> Vec<ShortcutDoc> {
+    [
+        ShortcutDoc { keys: "j / k / [N]j", category: "Navigation", description: "Move selection down / up (with optional count)" },
+        ShortcutDoc { keys: "h / l", category: "Navigation", description: "Switch focus pane (Servers <-> Channels <-> Feed <-> Thread)" },
+        ShortcutDoc { keys: "gg / G / [N]G", category: "Navigation", description: "Jump to top, bottom, or Nth item" },
+        ShortcutDoc { keys: "[c / ]c", category: "Navigation", description: "Previous / next channel in current Team" },
+        ShortcutDoc { keys: "[t / ]t", category: "Navigation", description: "Previous / next Team (Server)" },
+        ShortcutDoc { keys: "[u / ]u", category: "Navigation", description: "Jump to previous / next unread channel" },
+        ShortcutDoc { keys: "Enter / o", category: "Posts", description: "Open selected Post in Thread Drawer" },
+        ShortcutDoc { keys: "n / r / i", category: "Posts", description: "New Post / Reply to Post / Focus Composer (Insert mode)" },
+        ShortcutDoc { keys: "+ / L", category: "Posts", description: "Toggle Like reaction on selected Post" },
+        ShortcutDoc { keys: "yy / v", category: "Posts", description: "Yank Post text to register / Visual select mode" },
+        ShortcutDoc { keys: "/ or Ctrl+K", category: "Search", description: "Open Universal Fuzzy Search everywhere" },
+        ShortcutDoc { keys: "Ctrl+P or :p2p", category: "P2P", description: "Open P2P File Sharing Drawer" },
+        ShortcutDoc { keys: ":team / :ch / :status", category: "Command", description: "Execute Vim command-line jump or status update" },
+        ShortcutDoc { keys: "Esc / ?", category: "General", description: "Return to Normal mode & close overlay / Toggle Help" },
+    ]
+}

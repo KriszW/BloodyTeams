@@ -1,0 +1,167 @@
+/// Comprehensive unit tests for Preview 1: Vim motions, chords, count prefixes,
+/// pane navigation, and ex-commands covering happy, sad, and bad paths.
+namespace bloodyteams.vim
+
+// --- Happy paths ---
+
+test "happy: j/k motions support default count and multi-digit count prefixes" {
+    let v = VimEngine.new()
+    assert v.handle_char(106u32, false, false) == .MoveSelection { delta: 1i64 }  // j
+    assert v.handle_char(107u32, false, false) == .MoveSelection { delta: -1i64 } // k
+
+    // 12j -> MoveSelection { delta: 12 }
+    assert v.handle_char(49u32, false, false) == .Pending // '1'
+    assert v.handle_char(50u32, false, false) == .Pending // '2'
+    assert v.pending_display() == "12"
+    assert v.handle_char(106u32, false, false) == .MoveSelection { delta: 12i64 }
+    assert v.count == 0u64
+
+    // 3G -> JumpToIndex { one_based: 3 }
+    assert v.handle_char(51u32, false, false) == .Pending // '3'
+    assert v.handle_char(71u32, false, false) == .JumpToIndex { one_based: 3u64 }
+
+    // Bare G -> JumpBottom
+    assert v.handle_char(71u32, false, false) == .JumpBottom
+}
+
+test "happy: two-key chords gg, yy, [c, ]c, [t, ]t, [u, ]u emit exact actions" {
+    let v = VimEngine.new()
+    assert v.handle_char(103u32, false, false) == .Pending
+    assert v.pending_display() == "g"
+    assert v.handle_char(103u32, false, false) == .JumpTop
+
+    assert v.handle_char(121u32, false, false) == .Pending
+    assert v.handle_char(121u32, false, false) == .YankSelected
+
+    assert v.handle_char(91u32, false, false) == .Pending
+    assert v.handle_char(99u32, false, false) == .PrevChannel
+
+    assert v.handle_char(93u32, false, false) == .Pending
+    assert v.handle_char(99u32, false, false) == .NextChannel
+
+    assert v.handle_char(91u32, false, false) == .Pending
+    assert v.handle_char(116u32, false, false) == .PrevTeam
+
+    assert v.handle_char(93u32, false, false) == .Pending
+    assert v.handle_char(116u32, false, false) == .NextTeam
+
+    assert v.handle_char(91u32, false, false) == .Pending
+    assert v.handle_char(117u32, false, false) == .PrevUnread
+
+    assert v.handle_char(93u32, false, false) == .Pending
+    assert v.handle_char(117u32, false, false) == .NextUnread
+}
+
+test "happy: FocusPane steps cleanly across ServerRail, ChannelList, PostFeed, and optional ThreadDrawer" {
+    assert FocusPane.ServerRail.step(-1i64, false) == .ServerRail
+    assert FocusPane.ServerRail.step(1i64, false) == .ChannelList
+    assert FocusPane.ChannelList.step(1i64, false) == .PostFeed
+    assert FocusPane.PostFeed.step(1i64, false) == .PostFeed
+    assert FocusPane.PostFeed.step(1i64, true) == .ThreadDrawer
+    assert FocusPane.ThreadDrawer.step(1i64, true) == .ThreadDrawer
+    assert FocusPane.ThreadDrawer.step(-1i64, true) == .PostFeed
+}
+
+test "happy: mode transitions between Normal, Insert, Visual, Search, and Command" {
+    let v = VimEngine.new()
+    assert v.mode == .Normal
+
+    assert v.handle_char(105u32, false, false) == .FocusComposer // i
+    assert v.mode == .Insert
+    // Typing 'j' in Insert mode must pass through as Noop (not trigger Vim motion)
+    assert v.handle_char(106u32, false, false) == .Noop
+
+    // Escape returns to Normal
+    assert v.handle_char(27u32, false, false) == .CloseOverlay
+    assert v.mode == .Normal
+
+    // / enters Search mode
+    assert v.handle_char(47u32, false, false) == .OpenSearch
+    assert v.mode == .Search
+    assert v.handle_char(27u32, false, false) == .CloseOverlay
+    assert v.mode == .Normal
+
+    // : enters Command mode and Enter executes parsed command
+    assert v.handle_char(58u32, false, false) == .OpenCommandBar
+    assert v.mode == .Command
+    v.command_buf = "ch incidents"
+    assert v.handle_char(13u32, false, false) == .ExecuteCommand { cmd: .SwitchChannel { query: "incidents" } }
+    assert v.mode == .Normal
+
+    // v toggles Visual mode
+    assert v.handle_char(118u32, false, false) == .ToggleVisualSelect
+    assert v.mode == .Visual
+    assert v.handle_char(118u32, false, false) == .ToggleVisualSelect
+    assert v.mode == .Normal
+}
+
+test "happy: parse_command handles team, ch, post, search, status, p2p, sync, help, and quit" {
+    assert parse_command(":team Core Engineering") == .SwitchTeam { query: "Core Engineering" }
+    assert parse_command("ch arch") == .SwitchChannel { query: "arch" }
+    assert parse_command(":post Q4 Launch") == .NewPost { subject: "Q4 Launch" }
+    assert parse_command(":search trouter") == .Search { query: "trouter" }
+    assert parse_command(":status dnd") == .SetStatus { status: .DoNotDisturb }
+    assert parse_command(":status online") == .SetStatus { status: .Available }
+    assert parse_command(":p2p") == .OpenP2p
+    assert parse_command(":sync") == .Refresh
+    assert parse_command(":help") == .ToggleHelp
+    assert parse_command(":q") == .Quit
+    assert shortcut_catalog().len() >= 10u64
+}
+
+test "happy: Ctrl+K, Ctrl+P, Ctrl+d, Ctrl+u work globally and in Normal mode" {
+    let v = VimEngine.new()
+    v.enter_insert()
+    // Ctrl+K works even from Insert mode
+    assert v.handle_char(107u32, true, false) == .OpenSearch
+    assert v.mode == .Search
+    assert v.handle_char(112u32, false, true) == .ToggleP2pDrawer
+    v.enter_normal()
+    assert v.handle_char(100u32, true, false) == .HalfPageDown
+    assert v.handle_char(117u32, true, false) == .HalfPageUp
+}
+
+// --- Sad paths ---
+
+test "sad: disabled VimEngine ignores Normal motions while still allowing Escape and Ctrl+K" {
+    let v = VimEngine.new()
+    v.enabled = false
+    assert v.handle_char(106u32, false, false) == .Noop
+    assert v.handle_char(107u32, true, false) == .OpenSearch
+    assert v.handle_char(27u32, false, false) == .CloseOverlay
+}
+
+test "sad: parse_command rejects empty, missing-argument, and unknown commands" {
+    assert parse_command("") is .Unknown { .. }
+    assert parse_command(":") is .Unknown { .. }
+    assert parse_command(":team") is .Unknown { .. }
+    assert parse_command(":ch   ") is .Unknown { .. }
+    assert parse_command(":status banana") is .Unknown { .. }
+    assert parse_command(":nonexistent arg") is .Unknown { .. }
+}
+
+// --- Bad / Adversarial paths ---
+
+test "bad: extreme numeric count prefix clamps safely at MAX_VIM_COUNT without integer overflow" {
+    let v = VimEngine.new()
+    for _ in 0..30 {
+        assert v.handle_char(57u32, false, false) == .Pending // '9' repeated 30 times
+    }
+    assert v.count == MAX_VIM_COUNT
+    assert v.handle_char(106u32, false, false) == .MoveSelection { delta: MAX_VIM_COUNT.to_i64() }
+}
+
+test "bad: invalid second key in multi-key chords returns InvalidChord and resets pending state" {
+    let v = VimEngine.new()
+    assert v.handle_char(103u32, false, false) == .Pending // g
+    assert v.handle_char(122u32, false, false) is .InvalidChord { .. } // gz
+    assert v.pending == .None
+
+    assert v.handle_char(91u32, false, false) == .Pending // [
+    assert v.handle_char(120u32, false, false) is .InvalidChord { .. } // [x
+    assert v.pending == .None
+
+    assert v.handle_char(121u32, false, false) == .Pending // y
+    assert v.handle_char(113u32, false, false) is .InvalidChord { .. } // yq
+    assert v.pending == .None
+}
