@@ -1,0 +1,417 @@
+/// Local offline SQLite 3 cache over Blood's pure-Blood `sql` + `sql.sqlite` (`bsqlite`) stack.
+/// Persists Teams, Channels, Posts, Replies, Presence, and metadata with forward-only migrations.
+namespace bloodyteams.cache
+
+/// Ordered schema migrations for BloodyTeams's local SQLite cache.
+pub fn cache_migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1
+            name: "initial_teams_channels_posts"
+            up: """
+                CREATE TABLE IF NOT EXISTS teams (
+                    id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    initials TEXT NOT NULL DEFAULT '',
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    position INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS channels (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'standard',
+                    is_general INTEGER NOT NULL DEFAULT 0,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    mention_count INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_channels_team ON channels(team_id);
+                CREATE TABLE IF NOT EXISTS posts (
+                    id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    sender_id TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    edited_at TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    importance TEXT NOT NULL DEFAULT 'normal',
+                    body_html TEXT NOT NULL DEFAULT '',
+                    body_text TEXT NOT NULL DEFAULT '',
+                    reactions_json TEXT NOT NULL DEFAULT '[]',
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    is_pinned INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel_id, created_at);
+                CREATE TABLE IF NOT EXISTS replies (
+                    id TEXT PRIMARY KEY,
+                    post_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    edited_at TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    body_html TEXT NOT NULL DEFAULT '',
+                    body_text TEXT NOT NULL DEFAULT '',
+                    reactions_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE INDEX IF NOT EXISTS idx_replies_post ON replies(post_id, created_at);
+                CREATE TABLE IF NOT EXISTS presence (
+                    user_id TEXT PRIMARY KEY,
+                    availability TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+            """
+        }
+    ]
+}
+
+/// Applies all pending schema migrations (idempotent).
+pub fn init_schema() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(cache_migrations())?
+}
+
+@derive(sql.Row)
+priv struct TeamRow {
+    id: str
+    display_name: str
+    description: str
+    initials: str
+    unread_count: i64
+    is_archived: i64
+    position: i64
+}
+
+@derive(sql.Row)
+priv struct ChannelRow {
+    id: str
+    team_id: str
+    display_name: str
+    description: str
+    kind: str
+    is_general: i64
+    is_pinned: i64
+    unread_count: i64
+    mention_count: i64
+}
+
+@derive(sql.Row)
+priv struct PostRow {
+    id: str
+    team_id: str
+    channel_id: str
+    subject: str
+    sender_id: str
+    sender_name: str
+    created_at: str
+    edited_at: Option<str>
+    deleted: i64
+    importance: str
+    body_html: str
+    body_text: str
+    reactions_json: str
+    attachments_json: str
+    is_pinned: i64
+}
+
+@derive(sql.Row)
+priv struct ReplyRow {
+    id: str
+    post_id: str
+    channel_id: str
+    sender_id: str
+    sender_name: str
+    created_at: str
+    edited_at: Option<str>
+    deleted: i64
+    body_html: str
+    body_text: str
+    reactions_json: str
+}
+
+@derive(sql.Row)
+priv struct PresenceRow {
+    user_id: str
+    availability: str
+}
+
+priv fn kind_to_db(k: bloodyteams.model.ChannelKind) -> str {
+    match k {
+        .Standard => "standard"
+        .Private => "private"
+        .Shared => "shared"
+    }
+}
+
+/// Upserts a list of Teams into SQLite inside a write transaction.
+pub fn save_teams(teams: Vec<bloodyteams.model.Team>) needs { sql.Db } fails { sql.Error } {
+    for t in teams {
+        let id = t.id
+        let name = t.display_name
+        let desc = t.description
+        let init = t.initials
+        let unread = t.unread_count.to_i64()
+        let arch: i64 = if t.is_archived { 1i64 } else { 0i64 }
+        let pos = t.position.to_i64()
+        let _ = sql"""
+            INSERT INTO teams(id, display_name, description, initials, unread_count, is_archived, position)
+            VALUES($id, $name, $desc, $init, $unread, $arch, $pos)
+            ON CONFLICT(id) DO UPDATE SET
+                display_name = excluded.display_name,
+                description = excluded.description,
+                initials = excluded.initials,
+                unread_count = excluded.unread_count,
+                is_archived = excluded.is_archived,
+                position = excluded.position
+        """.exec()?
+    }
+}
+
+/// Loads all cached Teams ordered by position.
+pub fn load_teams() -> Vec<bloodyteams.model.Team> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, display_name, description, initials, unread_count, is_archived, position
+        FROM teams
+        ORDER BY position ASC, display_name ASC
+    """.query_as<TeamRow>()?
+    let out: Vec<bloodyteams.model.Team> = []
+    for r in move rows {
+        out.push(bloodyteams.model.Team {
+            id: r.id
+            display_name: r.display_name
+            description: r.description
+            initials: r.initials
+            unread_count: std.num.max<i64>(r.unread_count, 0i64).to_u64()
+            is_archived: r.is_archived != 0i64
+            position: std.num.max<i64>(r.position, 0i64).to_u64()
+        })
+    }
+    out
+}
+
+/// Upserts Channels for a Team.
+pub fn save_channels(channels: Vec<bloodyteams.model.Channel>) needs { sql.Db } fails { sql.Error } {
+    for ch in channels {
+        let id = ch.id
+        let tid = ch.team_id
+        let name = ch.display_name
+        let desc = ch.description
+        let kind = kind_to_db(ch.kind)
+        let is_gen: i64 = if ch.is_general { 1i64 } else { 0i64 }
+        let is_pin: i64 = if ch.is_pinned { 1i64 } else { 0i64 }
+        let unread = ch.unread_count.to_i64()
+        let mentions = ch.mention_count.to_i64()
+        let _ = sql"""
+            INSERT INTO channels(id, team_id, display_name, description, kind, is_general, is_pinned, unread_count, mention_count)
+            VALUES($id, $tid, $name, $desc, $kind, $is_gen, $is_pin, $unread, $mentions)
+            ON CONFLICT(id) DO UPDATE SET
+                team_id = excluded.team_id,
+                display_name = excluded.display_name,
+                description = excluded.description,
+                kind = excluded.kind,
+                is_general = excluded.is_general,
+                is_pinned = excluded.is_pinned,
+                unread_count = excluded.unread_count,
+                mention_count = excluded.mention_count
+        """.exec()?
+    }
+}
+
+/// Loads all cached Channels belonging to `team_id` (General first, then alphabetical).
+pub fn load_channels(team_id: str) -> Vec<bloodyteams.model.Channel> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, team_id, display_name, description, kind, is_general, is_pinned, unread_count, mention_count
+        FROM channels
+        WHERE team_id = $team_id
+        ORDER BY is_general DESC, is_pinned DESC, display_name ASC
+    """.query_as<ChannelRow>()?
+    let out: Vec<bloodyteams.model.Channel> = []
+    for r in move rows {
+        out.push(bloodyteams.model.Channel {
+            id: r.id
+            team_id: r.team_id
+            display_name: r.display_name
+            description: r.description
+            kind: bloodyteams.model.ChannelKind.parse(r.kind)
+            is_general: r.is_general != 0i64
+            is_pinned: r.is_pinned != 0i64
+            unread_count: std.num.max<i64>(r.unread_count, 0i64).to_u64()
+            mention_count: std.num.max<i64>(r.mention_count, 0i64).to_u64()
+        })
+    }
+    out
+}
+
+/// Upserts a single Reply row.
+pub fn save_reply(r: bloodyteams.model.Reply) needs { sql.Db } fails { sql.Error } {
+    let id = r.id
+    let pid = r.post_id
+    let cid = r.channel_id
+    let sid = r.sender_id
+    let sname = r.sender_name
+    let created = r.created_at
+    let edited = r.edited_at
+    let del: i64 = if r.deleted { 1i64 } else { 0i64 }
+    let bhtml = r.body_html
+    let btxt = r.body_text
+    let rjson = std.json.encode<Vec<bloodyteams.model.Reaction>>(r.reactions)
+    let _ = sql"""
+        INSERT INTO replies(id, post_id, channel_id, sender_id, sender_name, created_at, edited_at, deleted, body_html, body_text, reactions_json)
+        VALUES($id, $pid, $cid, $sid, $sname, $created, $edited, $del, $bhtml, $btxt, $rjson)
+        ON CONFLICT(id) DO UPDATE SET
+            edited_at = excluded.edited_at,
+            deleted = excluded.deleted,
+            body_html = excluded.body_html,
+            body_text = excluded.body_text,
+            reactions_json = excluded.reactions_json
+    """.exec()?
+}
+
+/// Upserts a Post and all of its inline Replies.
+pub fn save_post(p: bloodyteams.model.Post) needs { sql.Db } fails { sql.Error } {
+    let id = p.id
+    let tid = p.team_id
+    let cid = p.channel_id
+    let subj = p.subject
+    let sid = p.sender_id
+    let sname = p.sender_name
+    let created = p.created_at
+    let edited = p.edited_at
+    let del: i64 = if p.deleted { 1i64 } else { 0i64 }
+    let imp = p.importance.as_api_str()
+    let bhtml = p.body_html
+    let btxt = p.body_text
+    let rjson = std.json.encode<Vec<bloodyteams.model.Reaction>>(p.reactions)
+    let ajson = std.json.encode<Vec<bloodyteams.model.Attachment>>(p.attachments)
+    let pin: i64 = if p.is_pinned { 1i64 } else { 0i64 }
+    let _ = sql"""
+        INSERT INTO posts(id, team_id, channel_id, subject, sender_id, sender_name, created_at, edited_at, deleted, importance, body_html, body_text, reactions_json, attachments_json, is_pinned)
+        VALUES($id, $tid, $cid, $subj, $sid, $sname, $created, $edited, $del, $imp, $bhtml, $btxt, $rjson, $ajson, $pin)
+        ON CONFLICT(id) DO UPDATE SET
+            subject = excluded.subject,
+            edited_at = excluded.edited_at,
+            deleted = excluded.deleted,
+            importance = excluded.importance,
+            body_html = excluded.body_html,
+            body_text = excluded.body_text,
+            reactions_json = excluded.reactions_json,
+            attachments_json = excluded.attachments_json,
+            is_pinned = excluded.is_pinned
+    """.exec()?
+    for rep in p.replies {
+        save_reply(rep)?
+    }
+}
+
+/// Loads all cached Replies for `post_id` ordered chronologically.
+pub fn load_replies(post_id: str) -> Vec<bloodyteams.model.Reply> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, post_id, channel_id, sender_id, sender_name, created_at, edited_at, deleted, body_html, body_text, reactions_json
+        FROM replies
+        WHERE post_id = $post_id
+        ORDER BY created_at ASC, id ASC
+    """.query_as<ReplyRow>()?
+    let out: Vec<bloodyteams.model.Reply> = []
+    for r in move rows {
+        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) catch { _ => [] }
+        out.push(bloodyteams.model.Reply {
+            id: r.id
+            post_id: r.post_id
+            channel_id: r.channel_id
+            sender_id: r.sender_id
+            sender_name: r.sender_name
+            created_at: r.created_at
+            edited_at: r.edited_at
+            deleted: r.deleted != 0i64
+            body_html: r.body_html
+            body_text: r.body_text
+            reactions: move reactions
+        })
+    }
+    out
+}
+
+/// Loads all cached Posts (with hydrated Replies) for `channel_id`.
+pub fn load_posts(channel_id: str) -> Vec<bloodyteams.model.Post> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, team_id, channel_id, subject, sender_id, sender_name, created_at, edited_at, deleted, importance, body_html, body_text, reactions_json, attachments_json, is_pinned
+        FROM posts
+        WHERE channel_id = $channel_id
+        ORDER BY created_at ASC, id ASC
+    """.query_as<PostRow>()?
+    let out: Vec<bloodyteams.model.Post> = []
+    for r in move rows {
+        let reactions = std.json.decode<Vec<bloodyteams.model.Reaction>>(r.reactions_json) catch { _ => [] }
+        let attachments = std.json.decode<Vec<bloodyteams.model.Attachment>>(r.attachments_json) catch { _ => [] }
+        let replies = load_replies(r.id)?
+        let rcount = replies.len()
+        out.push(bloodyteams.model.Post {
+            id: r.id
+            team_id: r.team_id
+            channel_id: r.channel_id
+            subject: r.subject
+            sender_id: r.sender_id
+            sender_name: r.sender_name
+            created_at: r.created_at
+            edited_at: r.edited_at
+            deleted: r.deleted != 0i64
+            importance: bloodyteams.model.PostImportance.parse(r.importance)
+            body_html: r.body_html
+            body_text: r.body_text
+            reactions: move reactions
+            attachments: move attachments
+            replies: move replies
+            reply_count: rcount
+            is_pinned: r.is_pinned != 0i64
+        })
+    }
+    out
+}
+
+/// Marks a cached post soft-deleted.
+pub fn mark_post_deleted(post_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE posts SET deleted = 1 WHERE id = $post_id".exec()?
+}
+
+/// Persists a user's presence status.
+pub fn save_presence(user_id: str, status: bloodyteams.model.PresenceStatus) needs { sql.Db } fails { sql.Error } {
+    let avail = status.as_api_str()
+    let _ = sql"""
+        INSERT INTO presence(user_id, availability)
+        VALUES($user_id, $avail)
+        ON CONFLICT(user_id) DO UPDATE SET availability = excluded.availability
+    """.exec()?
+}
+
+/// Loads all cached user presence entries.
+pub fn load_presence() -> Vec<(str, bloodyteams.model.PresenceStatus)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT user_id, availability FROM presence ORDER BY user_id ASC".query_as<PresenceRow>()?
+    let out: Vec<(str, bloodyteams.model.PresenceStatus)> = []
+    for r in move rows {
+        out.push((r.user_id, bloodyteams.model.PresenceStatus.parse(r.availability)))
+    }
+    out
+}
+
+/// Stores an arbitrary metadata key-value pair.
+pub fn set_meta(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO meta(key, value)
+        VALUES($key, $value)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    """.exec()?
+}
+
+/// Reads a metadata value if present.
+pub fn get_meta(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM meta WHERE key = $key".scalar_opt<str>()?
+}

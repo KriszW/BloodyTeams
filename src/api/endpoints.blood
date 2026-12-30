@@ -1,0 +1,216 @@
+/// Microsoft Teams API URL construction, regional endpoint discovery (`regionGtms`),
+/// and strict RFC 3986 path-segment percent-encoding.
+namespace bloodyteams.api
+
+/// Endpoint configuration for Microsoft Graph, Teams CSA, chatsvc, Presence, Authz, and Trouter.
+@derive(Eq, Show)
+pub struct ServiceEndpoints {
+    pub graph_base: str
+    pub chatsvc_base: str
+    pub csa_base: str
+    pub presence_base: str
+    pub authz_url: str
+    pub trouter_ws_url: str
+    pub cloud_region: str = "emea"
+}
+
+/// Default Microsoft Teams commercial cloud endpoints.
+pub fn ServiceEndpoints.commercial(cloud_region: str) -> ServiceEndpoints {
+    let r = if cloud_region.trim().is_empty() { "emea" } else { cloud_region.trim().clone() }
+    ServiceEndpoints {
+        graph_base: "https://graph.microsoft.com"
+        chatsvc_base: "https://teams.cloud.microsoft/api/chatsvc/$r/v1"
+        csa_base: "https://teams.cloud.microsoft/api/csa/$r/api/v1"
+        presence_base: "https://presence.teams.microsoft.com/v1"
+        authz_url: "https://teams.cloud.microsoft/api/authsvc/v1.0/authz"
+        trouter_ws_url: "wss://go-eu.trouter.teams.microsoft.com/v4/c"
+        cloud_region: move r
+    }
+}
+
+/// Points all Teams service families at a single local mock HTTP server (`http://127.0.0.1:<port>`).
+pub fn ServiceEndpoints.local_mock(base_url: str) -> ServiceEndpoints {
+    let b = strip_trailing_slash(base_url)
+    let ws_base = if b.starts_with("https://") {
+        "wss://${b[8..b.len()]}"
+    } else if b.starts_with("http://") {
+        "ws://${b[7..b.len()]}"
+    } else {
+        "ws://$b"
+    }
+    ServiceEndpoints {
+        graph_base: b.clone()
+        chatsvc_base: "$b/api/chatsvc/emea/v1"
+        csa_base: "$b/api/csa/emea/api/v1"
+        presence_base: "$b/v1"
+        authz_url: "$b/api/authsvc/v1.0/authz"
+        trouter_ws_url: "$ws_base/v4/c"
+        cloud_region: "emea"
+    }
+}
+
+/// Removes any trailing `/` characters from a base URL.
+pub fn strip_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+/// Updates endpoints from a `regionGtms` payload returned by `/api/authsvc/v1.0/authz`.
+pub fn ServiceEndpoints.apply_region_gtms(
+    mut ep: ServiceEndpoints,
+    chatsvc_afd: Option<str>,
+    csa_url: Option<str>,
+    presence_url: Option<str>,
+    trouter_url: Option<str>,
+) {
+    if chatsvc_afd is .Some(v) && !v.trim().is_empty() {
+        let base = strip_trailing_slash(v.trim())
+        ep.chatsvc_base = if base.ends_with("/v1") { base } else { "$base/v1" }
+    }
+    if csa_url is .Some(v) && !v.trim().is_empty() {
+        ep.csa_base = strip_trailing_slash(v.trim())
+    }
+    if presence_url is .Some(v) && !v.trim().is_empty() {
+        let base = strip_trailing_slash(v.trim())
+        ep.presence_base = if base.ends_with("/v1") { base } else { "$base/v1" }
+    }
+    if trouter_url is .Some(v) && !v.trim().is_empty() {
+        ep.trouter_ws_url = strip_trailing_slash(v.trim())
+    }
+}
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'A' + (nibble - 10u8) }
+}
+
+/// Percent-encodes a single URL path segment per RFC 3986 (unreserved: `A-Z a-z 0-9 - . _ ~`).
+/// Essential for Teams thread IDs like `19:abc@thread.tacv2` -> `19%3Aabc%40thread.tacv2`.
+pub fn encode_path_segment(seg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit((b >> 4u8) & 0x0fu8))
+            out.push_byte(hex_digit(b & 0x0fu8))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn from_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    .None
+}
+
+/// Percent-decodes a single URL path segment, failing on truncated or invalid `%XX` sequences.
+pub fn decode_path_segment(seg: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = seg.len()
+    while i < n {
+        let b = seg.byte(i)
+        if b == '%' {
+            if i + 2 >= n { fail std.Malformed { at: i } }
+            let .Some(hi) = from_hex_nibble(seg.byte(i + 1)) else { fail std.Malformed { at: i + 1 } }
+            let .Some(lo) = from_hex_nibble(seg.byte(i + 2)) else { fail std.Malformed { at: i + 2 } }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str()?
+}
+
+/// `GET /v1.0/me?$select=id,displayName,mail,jobTitle`
+pub fn ServiceEndpoints.me_url(ep: ServiceEndpoints) -> str {
+    "${ep.graph_base}/v1.0/me?$$select=id,displayName,mail,jobTitle"
+}
+
+/// `GET /v1.0/me/joinedTeams?$select=id,displayName,description,isArchived`
+pub fn ServiceEndpoints.joined_teams_url(ep: ServiceEndpoints) -> str {
+    "${ep.graph_base}/v1.0/me/joinedTeams?$$select=id,displayName,description,isArchived"
+}
+
+/// `GET /v1.0/teams/{teamId}/channels?$select=id,displayName,description,membershipType`
+pub fn ServiceEndpoints.team_channels_url(ep: ServiceEndpoints, team_id: str) -> str {
+    let t = encode_path_segment(team_id)
+    "${ep.graph_base}/v1.0/teams/$t/channels?$$select=id,displayName,description,membershipType"
+}
+
+/// `GET /v1.0/teams/{teamId}/channels/{channelId}/messages?$top={top}&$expand=replies`
+pub fn ServiceEndpoints.channel_posts_url(ep: ServiceEndpoints, team_id: str, channel_id: str, top: u64) -> str {
+    let t = encode_path_segment(team_id)
+    let c = encode_path_segment(channel_id)
+    let clamped = std.num.clamp<u64>(top, 1u64, 50u64)
+    "${ep.graph_base}/v1.0/teams/$t/channels/$c/messages?$$top=$clamped&$$expand=replies"
+}
+
+/// `POST /v1.0/teams/{teamId}/channels/{channelId}/messages`
+pub fn ServiceEndpoints.channel_create_post_url(ep: ServiceEndpoints, team_id: str, channel_id: str) -> str {
+    let t = encode_path_segment(team_id)
+    let c = encode_path_segment(channel_id)
+    "${ep.graph_base}/v1.0/teams/$t/channels/$c/messages"
+}
+
+/// `GET / POST /v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/replies`
+pub fn ServiceEndpoints.post_replies_url(ep: ServiceEndpoints, team_id: str, channel_id: str, post_id: str) -> str {
+    let t = encode_path_segment(team_id)
+    let c = encode_path_segment(channel_id)
+    let p = encode_path_segment(post_id)
+    "${ep.graph_base}/v1.0/teams/$t/channels/$c/messages/$p/replies"
+}
+
+/// `GET / PATCH /v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}`
+pub fn ServiceEndpoints.post_item_url(ep: ServiceEndpoints, team_id: str, channel_id: str, post_id: str) -> str {
+    let t = encode_path_segment(team_id)
+    let c = encode_path_segment(channel_id)
+    let p = encode_path_segment(post_id)
+    "${ep.graph_base}/v1.0/teams/$t/channels/$c/messages/$p"
+}
+
+/// `POST /v1.0/teams/{teamId}/channels/{channelId}/messages/{postId}/softDelete`
+pub fn ServiceEndpoints.post_soft_delete_url(ep: ServiceEndpoints, team_id: str, channel_id: str, post_id: str) -> str {
+    let t = encode_path_segment(team_id)
+    let c = encode_path_segment(channel_id)
+    let p = encode_path_segment(post_id)
+    "${ep.graph_base}/v1.0/teams/$t/channels/$c/messages/$p/softDelete"
+}
+
+/// `PUT / DELETE /api/chatsvc/{region}/v1/users/ME/conversations/{conv}/messages/{msgId}/properties?name=emotions`
+pub fn ServiceEndpoints.chatsvc_emotions_url(ep: ServiceEndpoints, conv_id: str, msg_id: str) -> str {
+    let c = encode_path_segment(conv_id)
+    let m = encode_path_segment(msg_id)
+    "${ep.chatsvc_base}/users/ME/conversations/$c/messages/$m/properties?name=emotions"
+}
+
+/// `GET /api/csa/{region}/api/v1/teams/users/me?isPrefetch=false&enableMembershipSummary=true`
+pub fn ServiceEndpoints.csa_teams_me_url(ep: ServiceEndpoints) -> str {
+    "${ep.csa_base}/teams/users/me?isPrefetch=false&enableMembershipSummary=true"
+}
+
+/// `POST {presence_base}/presence/getpresence/`
+pub fn ServiceEndpoints.presence_batch_url(ep: ServiceEndpoints) -> str {
+    "${ep.presence_base}/presence/getpresence/"
+}
+
+/// `PUT {presence_base}/me/forceavailability/`
+pub fn ServiceEndpoints.presence_self_url(ep: ServiceEndpoints) -> str {
+    "${ep.presence_base}/me/forceavailability/"
+}

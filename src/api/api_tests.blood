@@ -1,0 +1,178 @@
+/// Unit tests for Microsoft Teams API endpoints, Trouter codec, auth, and HTTP client
+/// covering happy, sad (401/403/404/429/500), and bad (malformed JSON, bad IDs) paths.
+namespace bloodyteams.api
+
+// --- Endpoints & Percent-Encoding ---
+
+test "happy: encode_path_segment percent-encodes Teams thread IDs and round-trips" {
+    let raw = "19:abc_123@thread.tacv2"
+    let enc = encode_path_segment(raw)
+    assert enc == "19%3Aabc_123%40thread.tacv2"
+    assert decode_path_segment(enc)? == raw
+}
+
+test "happy: ServiceEndpoints builds Graph, chatsvc, CSA, and Presence URLs" {
+    let ep = ServiceEndpoints.commercial("emea")
+    assert ep.channel_posts_url("team-1", "19:gen@thread.tacv2", 25u64) ==
+        "https://graph.microsoft.com/v1.0/teams/team-1/channels/19%3Agen%40thread.tacv2/messages?$$top=25&$$expand=replies"
+    assert ep.chatsvc_emotions_url("19:gen@thread.tacv2", "1800001") ==
+        "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations/19%3Agen%40thread.tacv2/messages/1800001/properties?name=emotions"
+    assert ep.presence_batch_url() == "https://presence.teams.microsoft.com/v1/presence/getpresence/"
+}
+
+test "happy: apply_region_gtms rewrites endpoints dynamically" {
+    let ep = ServiceEndpoints.commercial("emea")
+    ep.apply_region_gtms(
+        .Some("https://teams.cloud.microsoft/api/chatsvc/amer/"),
+        .Some("https://teams.cloud.microsoft/api/csa/amer/api/v1/"),
+        .Some("https://presence-amer.teams.microsoft.com/"),
+        .Some("wss://go-us.trouter.teams.microsoft.com/v4/c"),
+    )
+    assert ep.chatsvc_base == "https://teams.cloud.microsoft/api/chatsvc/amer/v1"
+    assert ep.csa_base == "https://teams.cloud.microsoft/api/csa/amer/api/v1"
+    assert ep.presence_base == "https://presence-amer.teams.microsoft.com/v1"
+    assert ep.trouter_ws_url == "wss://go-us.trouter.teams.microsoft.com/v4/c"
+}
+
+test "bad: decode_path_segment rejects truncated or invalid hex escapes" {
+    assert (try decode_path_segment("abc%2")) is .Err(_)
+    assert (try decode_path_segment("abc%ZZ")) is .Err(_)
+}
+
+// --- Trouter WebSocket Frame Codec ---
+
+test "happy: parse_trouter_frame decodes hello, heartbeat, push, event, and ack frames" {
+    assert parse_trouter_frame("1:::sid-123") is .Hello { .. }
+    assert parse_trouter_frame("2::") == .Heartbeat
+    assert parse_trouter_frame("6:::42+") == .Ack { ack_id: 42i64 }
+    let push = parse_trouter_frame(r#"3:::{"id":7,"url":"/v4/f/tok/messaging","body":"{}"}"#)
+    assert push == .Push { id: 7i64, url: "/v4/f/tok/messaging", body: "{}" }
+    let ev = parse_trouter_frame(r#"5:::{"name":"trouter.connected","args":[{"surl":"https://t"}]}"#)
+    assert ev is .Event { name: "trouter.connected", .. }
+    assert encode_push_ack(7i64) == r#"3:::{"id":7,"status":200,"headers":{},"body":""}"#
+    assert encode_auth_frame("tok-1").contains("user.authenticate")
+}
+
+test "happy: classify_push_event classifies new post, typing, read receipt, and presence" {
+    let body_msg = r#"{"resourceType":"NewMessage","resource":{"messagetype":"RichText/Html","conversationLink":"https://x/conversations/19%3Aeng%40thread.tacv2;messageid=999"}}"#
+    assert classify_push_event("/v4/f/t/messaging", body_msg) == .NewPost { conversation_id: "19:eng@thread.tacv2" }
+
+    let body_typing = r#"{"resourceType":"NewMessage","resource":{"messagetype":"Control/Typing","conversationLink":"https://x/conversations/19%3Aeng%40thread.tacv2"}}"#
+    assert classify_push_event("/v4/f/t/messaging", body_typing) == .Typing { conversation_id: "19:eng@thread.tacv2" }
+
+    assert classify_push_event("/v4/f/t/unifiedPresenceService", "{}") == .PresenceChanged
+}
+
+test "sad and bad: parse_trouter_frame handles unauthorized and malformed frames" {
+    assert parse_trouter_frame(r#"0:::{"reason":"token_expired"}"#) == .Unauthorized { reason: "token_expired" }
+    assert parse_trouter_frame("") is .Malformed { .. }
+    assert parse_trouter_frame("garbage") is .Malformed { .. }
+    assert parse_trouter_frame("3:::not-json") is .Malformed { .. }
+    assert parse_trouter_frame(r#"3:::{"id":0,"url":"/x","body":""}"#) is .Malformed { .. }
+    assert parse_trouter_frame("9:::unknown") is .Malformed { .. }
+    assert classify_push_event("/v4/f/t/messaging", "not-json") == .Ignored
+}
+
+// --- Auth & TeamsClient over http.Client.Stub ---
+
+test "happy: TeamsClient fetches profile, teams, channels, posts, replies, and presence" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/v1.0/me",
+            200u16,
+            r#"{"id":"u-me","displayName":"Alex Rivera","mail":"alex@bloody.dev","jobTitle":"Staff Engineer"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1.0/me/joinedTeams",
+            200u16,
+            r#"{"value":[{"id":"team-core","displayName":"Core Systems","description":"Low-level runtime"}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1.0/teams/team-core/channels",
+            200u16,
+            r#"{"value":[{"id":"19:gen@thread.tacv2","displayName":"General","membershipType":"standard"}]}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/v1.0/teams/team-core/channels/19%3Agen%40thread.tacv2/messages",
+            200u16,
+            r#"{"value":[{"id":"p-1","subject":"Welcome","importance":"high","createdDateTime":"2026-12-30T10:00:00Z","from":{"user":{"id":"u-me","displayName":"Alex Rivera"}},"body":{"contentType":"html","content":"<p>Hello <b>world</b></p>"},"reactions":[{"reactionType":"like","user":{"user":{"id":"u-me"}}},{"reactionType":"follow","user":{"user":{"id":"u-me"}}}],"replies":[{"id":"r-1","replyToId":"p-1","createdDateTime":"2026-12-30T10:05:00Z","from":{"user":{"id":"u-bob","displayName":"Bob"}},"body":{"contentType":"html","content":"<p>First reply!</p>"}}]}]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/presence/getpresence/",
+            200u16,
+            r#"[{"mri":"8:orgid:u-bob","presence":{"availability":"DoNotDisturb"}}]"#,
+        )
+
+        let client = TeamsClient.for_mock("http://127.0.0.1:9999", "tok-valid")
+        let me = client.fetch_me()?
+        assert me.id == "u-me" && me.display_name == "Alex Rivera"
+        client.me_id = me.id.clone()
+
+        let teams = client.fetch_teams()?
+        assert teams.len() == 1 && teams[0].initials == "CS"
+
+        let channels = client.fetch_channels("team-core")?
+        assert channels.len() == 1 && channels[0].is_general
+
+        let posts = client.fetch_posts("team-core", "19:gen@thread.tacv2", 20u64)?
+        assert posts.len() == 1
+        assert posts[0].subject == "Welcome"
+        assert posts[0].importance == .High
+        assert posts[0].body_text == "Hello world"
+        // Internal `follow` annotation must be filtered out; only `like` remains.
+        assert posts[0].reactions.len() == 1 && posts[0].reactions[0].key == "like" && posts[0].reactions[0].reacted_by_me
+        assert posts[0].replies.len() == 1 && posts[0].replies[0].body_text == "First reply!"
+
+        let pres = client.fetch_presence(["u-bob"])?
+        assert pres.len() == 1 && pres[0].0 == "u-bob" && pres[0].1 == .DoNotDisturb
+    }
+}
+
+test "happy: exchange_authz retrieves skypeToken and updates regionGtms" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/api/authsvc/v1.0/authz",
+            200u16,
+            r#"{"tokens":{"skypeToken":"sk-999","expiresIn":3600},"regionGtms":{"chatServiceAfd":"http://127.0.0.1:8080/api/chatsvc/us/"}}"#,
+        )
+        let ep = ServiceEndpoints.local_mock("http://127.0.0.1:8080")
+        let (skype_tok, ttl) = exchange_authz(mut ep, "spaces-tok")?
+        assert skype_tok == "sk-999" && ttl == 3600u64
+        assert ep.chatsvc_base == "http://127.0.0.1:8080/api/chatsvc/us/v1"
+    }
+}
+
+test "sad: TeamsClient surfaces 401, 403, 404, 429, and 500 HTTP failures cleanly" {
+    provide { http.Client.Stub(.empty()) } {
+        let client = TeamsClient.for_mock("http://127.0.0.1:9999", "tok")
+        http.ClientStubCtrl.on_get("/v1.0/me", 401u16, "unauthorized")
+        assert (try client.fetch_me()) == .Err(ApiError.Unauthorized)
+
+        http.ClientStubCtrl.on_get("/v1.0/me/joinedTeams", 403u16, "forbidden")
+        assert (try client.fetch_teams()) == .Err(ApiError.Forbidden)
+
+        http.ClientStubCtrl.on_get("/v1.0/teams/missing/channels", 404u16, "not found")
+        assert (try client.fetch_channels("missing")) is .Err(ApiError.NotFound { .. })
+
+        http.ClientStubCtrl.on_get("/v1.0/teams/t1/channels/c1/messages", 429u16, "throttled")
+        assert (try client.fetch_posts("t1", "c1", 10u64)) is .Err(ApiError.RateLimited { .. })
+
+        http.ClientStubCtrl.on_post("/v1.0/teams/t1/channels/c1/messages", 500u16, "internal error")
+        assert (try client.create_post("t1", "c1", "Subj", "Body", .Normal)) is .Err(ApiError.ServerError { status: 500u16, .. })
+    }
+}
+
+test "bad: TeamsClient rejects empty bearer token, invalid IDs, bad reaction keys, and malformed JSON" {
+    provide { http.Client.Stub(.empty()) } {
+        let empty_auth = TeamsClient.for_mock("http://127.0.0.1:9999", "   ")
+        assert (try empty_auth.fetch_me()) == .Err(ApiError.Unauthorized)
+
+        let client = TeamsClient.for_mock("http://127.0.0.1:9999", "tok")
+        assert (try client.fetch_channels("../bad")) is .Err(ApiError.Validation { .. })
+        assert (try client.create_post("t1", "c1", "Subj", "   ", .Normal)) is .Err(ApiError.Validation { .. })
+        assert (try client.set_reaction("c1", "p1", "<script>", true, 100u64)) is .Err(ApiError.Validation { .. })
+
+        http.ClientStubCtrl.on_get("/v1.0/me", 200u16, "{broken json")
+        assert (try client.fetch_me()) is .Err(ApiError.Decode { .. })
+    }
+}

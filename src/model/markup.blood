@@ -1,0 +1,262 @@
+/// Teams HTML <-> plain-text & Markdown rich-text codec with strict XSS/script stripping.
+namespace bloodyteams.model
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn match_tag_prefix(s: str, start: u64, needle: str) -> bool {
+    if start + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if ascii_lower_byte(s.byte(start + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn find_closing_angle(s: str, start: u64) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == '\'' && !in_double { in_single = !in_single }
+        else if b == '"' && !in_single { in_double = !in_double }
+        else if b == '>' && !in_single && !in_double { return .Some(i) }
+    }
+    .None
+}
+
+/// Converts Microsoft Teams HTML message content into clean, safe plain text for native display.
+/// Strips `<script>` and `<style>` blocks entirely, preserves paragraph/line breaks,
+/// annotates `<at>` mentions with `@`, and decodes WHATWG HTML entities.
+pub fn html_to_plain(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = raw.len()
+    let skip_tag: str = ""
+    let in_at = false
+
+    while i < n {
+        let b = raw.byte(i)
+        if b == '<' {
+            let .Some(close) = find_closing_angle(raw, i + 1) else {
+                // Unclosed angle bracket: treat literally when not inside script/style.
+                if skip_tag.is_empty() { out.push_byte('<') }
+                i += 1
+                continue
+            }
+            let tag_start = i + 1
+            // Skip leading whitespace inside tag
+            while tag_start < close && (raw.byte(tag_start) == ' ' || raw.byte(tag_start) == '\t') {
+                tag_start += 1
+            }
+
+            if !skip_tag.is_empty() {
+                if tag_start < close && raw.byte(tag_start) == '/' && match_tag_prefix(raw, tag_start + 1, skip_tag) {
+                    skip_tag = ""
+                }
+                i = close + 1
+                continue
+            }
+
+            if match_tag_prefix(raw, tag_start, "script") {
+                skip_tag = "script"
+            } else if match_tag_prefix(raw, tag_start, "style") {
+                skip_tag = "style"
+            } else if match_tag_prefix(raw, tag_start, "br") {
+                out.push_byte('\n')
+            } else if match_tag_prefix(raw, tag_start, "/p") || match_tag_prefix(raw, tag_start, "/div") || match_tag_prefix(raw, tag_start, "/li") || match_tag_prefix(raw, tag_start, "/blockquote") || match_tag_prefix(raw, tag_start, "/pre") {
+                if !out.is_empty() {
+                    let v = out.view_of()
+                    if v[v.len - 1] != '\n' { out.push_byte('\n') }
+                }
+            } else if match_tag_prefix(raw, tag_start, "li") {
+                out.push_str("• ")
+            } else if match_tag_prefix(raw, tag_start, "blockquote") {
+                out.push_str("> ")
+            } else if match_tag_prefix(raw, tag_start, "at") {
+                let after = tag_start + 2
+                if after >= close || raw.byte(after) == ' ' || raw.byte(after) == '>' {
+                    out.push_byte('@')
+                    in_at = true
+                }
+            } else if match_tag_prefix(raw, tag_start, "/at") {
+                in_at = false
+            }
+            i = close + 1
+        } else {
+            if skip_tag.is_empty() {
+                out.push_byte(b)
+            }
+            i += 1
+        }
+    }
+
+    let _ = in_at
+    let stripped = out.to_str() catch { _ => "" }
+    let decoded = html.decode_entities(stripped)
+    // Normalize non-breaking spaces (U+00A0 -> ASCII space) and collapse excessive blank lines
+    let normalized = decoded.replace("\u{00a0}", " ")
+    let lines = normalized.lines()
+    let clean_lines: Vec<str> = []
+    let prev_blank = true
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() {
+            if !prev_blank {
+                clean_lines.push("")
+                prev_blank = true
+            }
+        } else {
+            clean_lines.push(t.clone())
+            prev_blank = false
+        }
+    }
+    while !clean_lines.is_empty() && clean_lines[clean_lines.len() - 1].is_empty() {
+        let _ = clean_lines.pop() catch { _ => "" }
+    }
+    std.text.join(clean_lines, "\n")
+}
+
+/// Formats inline Markdown markers (`**bold**`, `*italic*`, `` `code` ``) into Teams-safe HTML.
+priv fn format_inline_markdown(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        // Inline code: `...`
+        if b == '`' {
+            let end_opt = line.find_from("`", i + 1) catch { _ => n }
+            if end_opt < n && end_opt > i + 1 {
+                let code_txt = line[(i + 1)..end_opt].clone()
+                out.push_str("<code>")
+                out.push_str(html.escape_text(code_txt))
+                out.push_str("</code>")
+                i = end_opt + 1
+                continue
+            }
+        }
+        // Bold: **...**
+        if b == '*' && i + 1 < n && line.byte(i + 1) == '*' {
+            let end_opt = line.find_from("**", i + 2) catch { _ => n }
+            if end_opt < n && end_opt > i + 2 {
+                let bold_txt = line[(i + 2)..end_opt].clone()
+                out.push_str("<strong>")
+                out.push_str(html.escape_text(bold_txt))
+                out.push_str("</strong>")
+                i = end_opt + 2
+                continue
+            }
+        }
+        // Markdown link: [label](url) — strictly validated with html.is_safe_url
+        if b == '[' {
+            let close_br = line.find_from("](", i + 1) catch { _ => n }
+            if close_br < n {
+                let close_par = line.find_from(")", close_br + 2) catch { _ => n }
+                if close_par < n {
+                    let label = line[(i + 1)..close_br].clone()
+                    let url = line[(close_br + 2)..close_par].clone()
+                    if html.is_safe_url(url) {
+                        out.push_str("<a href=\"")
+                        out.push_str(html.escape_attr(url))
+                        out.push_str("\">")
+                        out.push_str(html.escape_text(label))
+                        out.push_str("</a>")
+                    } else {
+                        // Drop unsafe link scheme (e.g. javascript:) and keep safe escaped text
+                        out.push_str(html.escape_text(label))
+                    }
+                    i = close_par + 1
+                    continue
+                }
+            }
+        }
+        // Escape single character safely
+        match b {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            _ => out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Encodes user-authored Markdown text into Microsoft Teams `<p>...</p>` HTML format.
+/// Supports paragraphs, fenced code blocks, blockquotes, inline code, bold, and safe links.
+pub fn markdown_to_teams_html(src: str) -> str {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { return "" }
+    let lines = trimmed.lines()
+    let out = std.bytes.Bytes.new()
+    let in_code = false
+
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.starts_with("```") {
+            if !in_code {
+                out.push_str("<pre><code>")
+                in_code = true
+            } else {
+                out.push_str("</code></pre>")
+                in_code = false
+            }
+            continue
+        }
+        if in_code {
+            out.push_str(html.escape_text(raw_line))
+            out.push_byte('\n')
+            continue
+        }
+        if line.is_empty() {
+            out.push_str("<p>&nbsp;</p>")
+        } else if line.starts_with("> ") {
+            out.push_str("<blockquote><p>")
+            out.push_str(format_inline_markdown(line[2..line.len()]))
+            out.push_str("</p></blockquote>")
+        } else {
+            out.push_str("<p>")
+            out.push_str(format_inline_markdown(raw_line))
+            out.push_str("</p>")
+        }
+    }
+    if in_code {
+        out.push_str("</code></pre>")
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Extracts unique `@handle` mention tokens from plain text or Markdown.
+pub fn extract_mentions(src: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if src.byte(i) == '@' {
+            let prev_ok = i == 0 || src.byte(i - 1) == ' ' || src.byte(i - 1) == '\n' || src.byte(i - 1) == '('
+            if prev_ok {
+                let start = i + 1
+                let end = start
+                while end < n {
+                    let c = src.byte(end)
+                    let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+                    if !ok { break }
+                    end += 1
+                }
+                if end > start {
+                    let handle = src[start..end].clone()
+                    if !found.contains(handle) {
+                        found.push(move handle)
+                    }
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}

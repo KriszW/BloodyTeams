@@ -1,0 +1,211 @@
+/// Teams real-time Trouter WebSocket wire-frame codec and push-event classifier.
+/// Speaks the Socket.IO-style `type:id:endpoint:data` text framing used by Teams push relays.
+namespace bloodyteams.api
+
+/// Parsed inbound Trouter text frame.
+@derive(Eq, Show)
+pub enum TrouterFrame {
+    Hello { raw: str }
+    Unauthorized { reason: str }
+    Heartbeat
+    Push { id: i64, url: str, body: str }
+    Event { name: str, raw: str }
+    Ack { ack_id: i64 }
+    Malformed { reason: str }
+}
+
+/// Semantic Teams real-time event decoded from an inbound Trouter push notification.
+@derive(Eq, Show)
+pub enum RealtimeEvent {
+    NewPost { conversation_id: str }
+    PostUpdated { conversation_id: str }
+    Typing { conversation_id: str }
+    PresenceChanged
+    ReadReceipt { conversation_id: str }
+    MessageLoss
+    Ignored
+}
+
+@derive(std.Json)
+priv struct PushEnvelope {
+    id: i64 = 0i64
+    url: str = ""
+    body: str = ""
+}
+
+@derive(std.Json)
+priv struct EventEnvelope {
+    name: str = ""
+}
+
+@derive(std.Json)
+priv struct UnauthPayload {
+    reason: str = "unauthorized"
+}
+
+@derive(std.Json)
+priv struct PushResource {
+    messagetype: str = ""
+    conversationLink: str = ""
+    to: str = ""
+    id: str = ""
+}
+
+@derive(std.Json)
+priv struct PushBody {
+    resourceType: str = ""
+    resource: Option<PushResource> = .None
+}
+
+/// Splits a Trouter frame `type:id:endpoint:payload` at the third `:` delimiter.
+priv fn split_trouter_payload(frame: str) -> Option<(u8, str, str)> {
+    if frame.is_empty() { return .None }
+    let kind = frame.byte(0)
+    if frame.len() < 3 || frame.byte(1) != ':' { return .None }
+    let c2 = frame.find_from(":", 2) catch { _ => return .None }
+    let id_part = frame[2..c2].clone()
+    let c3 = frame.find_from(":", c2 + 1) catch { _ => return .Some((kind, move id_part, "")) }
+    let payload = if c3 + 1 <= frame.len() { frame[(c3 + 1)..frame.len()].clone() } else { "" }
+    .Some((kind, move id_part, move payload))
+}
+
+/// Parses an inbound Trouter WebSocket text frame.
+pub fn parse_trouter_frame(raw: str) -> TrouterFrame {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Malformed { reason: "empty frame" }
+    }
+    if trimmed == "2::" || trimmed == "2:::" {
+        return .Heartbeat
+    }
+    let .Some((kind, id_part, payload)) = split_trouter_payload(trimmed) else {
+        return .Malformed { reason: "missing trouter colons" }
+    }
+    match kind {
+        '0' => {
+            let reason = if payload.is_empty() {
+                "disconnected"
+            } else {
+                let decoded = try std.json.decode<UnauthPayload>(payload)
+                match decoded {
+                    .Ok(u) => u.reason
+                    .Err(_) => payload.clone()
+                }
+            }
+            .Unauthorized { reason }
+        }
+        '1' => .Hello { raw: payload }
+        '2' => .Heartbeat
+        '3' => {
+            let decoded = try std.json.decode<PushEnvelope>(payload)
+            match decoded {
+                .Ok(env) => {
+                    if env.id <= 0 {
+                        .Malformed { reason: "push frame missing positive id" }
+                    } else {
+                        .Push { id: env.id, url: env.url, body: env.body }
+                    }
+                }
+                .Err(_) => .Malformed { reason: "invalid push json" }
+            }
+        }
+        '5' => {
+            let decoded = try std.json.decode<EventEnvelope>(payload)
+            match decoded {
+                .Ok(ev) => {
+                    if ev.name.is_empty() {
+                        .Malformed { reason: "event frame missing name" }
+                    } else {
+                        .Event { name: ev.name, raw: payload }
+                    }
+                }
+                .Err(_) => .Malformed { reason: "invalid event json" }
+            }
+        }
+        '6' => {
+            // Format: `6:::12+`
+            let cleaned = payload.replace("+", "")
+            let parsed: Option<i64> = try std.num.parse_i64(cleaned.trim())
+            match parsed {
+                .Some(v) => .Ack { ack_id: v }
+                .None => {
+                    let id_clean = id_part.replace("+", "")
+                    let parsed2: Option<i64> = try std.num.parse_i64(id_clean.trim())
+                    match parsed2 {
+                        .Some(v2) => .Ack { ack_id: v2 }
+                        .None => .Malformed { reason: "invalid ack id" }
+                    }
+                }
+            }
+        }
+        _ => .Malformed { reason: "unknown trouter frame type" }
+    }
+}
+
+/// Encodes a valid JSON `user.authenticate` frame with Bearer header.
+pub fn encode_auth_frame(ic3_token: str) -> str {
+    let auth_val = std.json.encode<str>("Bearer $ic3_token")
+    "5:::{\"name\":\"user.authenticate\",\"args\":[{\"headers\":{\"X-Ms-Test-User\":\"False\",\"Authorization\":$auth_val,\"X-MS-Migration\":\"True\"}}]}"
+}
+
+/// Encodes the heartbeat reply frame (`2::`).
+pub fn encode_heartbeat() -> str {
+    "2::"
+}
+
+/// Encodes an immediate HTTP-200 acknowledgement frame for an inbound push notification.
+pub fn encode_push_ack(push_id: i64) -> str {
+    "3:::{\"id\":$push_id,\"status\":200,\"headers\":{},\"body\":\"\"}"
+}
+
+/// Extracts a clean conversation ID from a `conversationLink` (stripping `;messageid=...`).
+pub fn extract_conversation_id(link: str) -> str {
+    let marker = "/conversations/"
+    let base = match try link.find(marker) {
+        .Ok(pos) => link[(pos + marker.len())..link.len()].clone()
+        .Err(_) => link.clone()
+    }
+    let clean = match try base.find(";messageid=") {
+        .Ok(semi) => base[0..semi].clone()
+        .Err(_) => base
+    }
+    decode_path_segment(clean) catch { _ => clean }
+}
+
+/// Classifies an inbound Trouter `Push` frame into a semantic `RealtimeEvent`.
+pub fn classify_push_event(url: str, body: str) -> RealtimeEvent {
+    if url.ends_with("/unifiedPresenceService") || url.contains("unifiedPresenceService") {
+        return .PresenceChanged
+    }
+    if url.contains("message_loss") {
+        return .MessageLoss
+    }
+    let decoded = try std.json.decode<PushBody>(body)
+    let .Ok(pb) = decoded else { return .Ignored }
+    let .Some(res) = pb.resource else { return .Ignored }
+    let raw_conv = if !res.conversationLink.is_empty() {
+        res.conversationLink
+    } else if !res.to.is_empty() {
+        res.to
+    } else {
+        res.id
+    }
+    let conv_id = extract_conversation_id(raw_conv)
+    if conv_id.is_empty() { return .Ignored }
+
+    match pb.resourceType {
+        "NewMessage" => {
+            if res.messagetype == "Control/Typing" || res.messagetype == "Control/ClearTyping" {
+                .Typing { conversation_id: move conv_id }
+            } else if res.messagetype == "ThreadActivity/MemberConsumptionHorizonUpdate" {
+                .ReadReceipt { conversation_id: move conv_id }
+            } else if res.messagetype.starts_with("Control/") {
+                .Ignored
+            } else {
+                .NewPost { conversation_id: move conv_id }
+            }
+        }
+        "MessageUpdate" => .PostUpdated { conversation_id: move conv_id }
+        _ => .Ignored
+    }
+}

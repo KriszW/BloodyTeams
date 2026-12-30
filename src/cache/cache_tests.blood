@@ -1,0 +1,98 @@
+/// Unit tests for local SQLite 3 offline cache (`sql.sqlite.Memory`).
+namespace bloodyteams.cache
+
+test "happy: SQLite cache migrates idempotently and round-trips teams, channels, posts, replies, presence, and meta" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let applied1 = init_schema()?
+        assert applied1 == 1u64
+        let applied2 = init_schema()?
+        assert applied2 == 0u64
+
+        save_teams([
+            bloodyteams.model.Team { id: "t-1", display_name: "Core Engineering", initials: "CE", unread_count: 3u64, position: 0u64 },
+            bloodyteams.model.Team { id: "t-2", display_name: "Security Ops", initials: "SO", unread_count: 0u64, position: 1u64 },
+        ])?
+        let teams = load_teams()?
+        assert teams.len() == 2 && teams[0].id == "t-1" && teams[0].unread_count == 3u64
+
+        save_channels([
+            bloodyteams.model.Channel { id: "c-eng", team_id: "t-1", display_name: "architecture", kind: .Standard },
+            bloodyteams.model.Channel { id: "c-gen", team_id: "t-1", display_name: "General", kind: .Standard, is_general: true },
+        ])?
+        let chans = load_channels("t-1")?
+        // General channel must sort first
+        assert chans.len() == 2 && chans[0].id == "c-gen" && chans[0].is_general
+
+        let post = bloodyteams.model.Post {
+            id: "p-100"
+            team_id: "t-1"
+            channel_id: "c-gen"
+            subject: "Launch Readiness"
+            sender_id: "u-1"
+            sender_name: "Ada"
+            created_at: "2026-12-30T10:00:00Z"
+            importance: .Urgent
+            body_html: "<p>All systems go</p>"
+            body_text: "All systems go"
+            reactions: [bloodyteams.model.Reaction { key: "rocket", count: 2u64, reacted_by_me: true, users: ["u-1", "u-2"] }]
+            replies: [
+                bloodyteams.model.Reply {
+                    id: "r-101"
+                    post_id: "p-100"
+                    channel_id: "c-gen"
+                    sender_id: "u-2"
+                    sender_name: "Bob"
+                    created_at: "2026-12-30T10:05:00Z"
+                    body_html: "<p>Confirmed</p>"
+                    body_text: "Confirmed"
+                }
+            ]
+            reply_count: 1u64
+        }
+        save_post(post)?
+        let loaded_posts = load_posts("c-gen")?
+        assert loaded_posts.len() == 1
+        assert loaded_posts[0].subject == "Launch Readiness"
+        assert loaded_posts[0].importance == .Urgent
+        assert loaded_posts[0].reactions.len() == 1 && loaded_posts[0].reactions[0].key == "rocket"
+        assert loaded_posts[0].replies.len() == 1 && loaded_posts[0].replies[0].body_text == "Confirmed"
+
+        let changed = mark_post_deleted("p-100")?
+        assert changed == 1i64
+        assert load_posts("c-gen")?[0].deleted
+
+        save_presence("u-1", .Busy)?
+        save_presence("u-1", .DoNotDisturb)?
+        let pres = load_presence()?
+        assert pres.len() == 1 && pres[0].1 == .DoNotDisturb
+
+        set_meta("active_team", "t-1")?
+        assert get_meta("active_team")? == .Some("t-1")
+    }
+}
+
+test "sad: loading missing team/channel/meta returns empty lists and None" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = init_schema()?
+        assert load_teams()?.is_empty()
+        assert load_channels("does-not-exist")?.is_empty()
+        assert load_posts("does-not-exist")?.is_empty()
+        assert load_replies("does-not-exist")?.is_empty()
+        assert get_meta("missing-key")?.is_none()
+        assert mark_post_deleted("missing-post")? == 0i64
+    }
+}
+
+test "bad: corrupt cached reactions JSON falls back safely to empty reactions without crashing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = init_schema()?
+        let _ = sql"""
+            INSERT INTO posts(id, team_id, channel_id, subject, sender_id, sender_name, created_at, reactions_json, attachments_json)
+            VALUES('p-bad', 't-1', 'c-1', 'Corrupt', 'u-1', 'Ada', '2026-12-30T10:00:00Z', '{not-valid-json', 'not-array')
+        """.exec()?
+        let posts = load_posts("c-1")?
+        assert posts.len() == 1
+        assert posts[0].reactions.is_empty()
+        assert posts[0].attachments.is_empty()
+    }
+}

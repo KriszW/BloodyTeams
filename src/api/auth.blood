@@ -1,0 +1,83 @@
+/// Authentication session model and Teams authz token-exchange client.
+namespace bloodyteams.api
+
+/// Supported authentication strategies for connecting to Microsoft Teams or a local mock server.
+@derive(Eq, Show)
+pub enum AuthMode {
+    MockBearer { token: str }
+    OAuthDeviceCode { tenant_id: str, client_id: str }
+    DirectTokens { graph_token: str, ic3_token: str }
+}
+
+/// Active token bundle stored in memory only (never serialized to logs).
+@derive(Eq)
+pub struct TokenSession {
+    pub graph_token: str
+    pub ic3_token: str
+    pub skype_token: str = ""
+    pub expires_at_secs: u64 = 0u64
+}
+
+/// Creates a development/mock token session.
+pub fn TokenSession.mock(token: str) -> TokenSession {
+    let tok = if token.trim().is_empty() { "bloodyteams-mock-token" } else { token.trim().clone() }
+    TokenSession {
+        graph_token: tok.clone()
+        ic3_token: tok.clone()
+        skype_token: "mock-skype-token"
+        expires_at_secs: 4_102_444_800u64
+    }
+}
+
+/// Returns true if the session has a usable token and has not expired (with 60s skew buffer).
+pub fn TokenSession.is_valid(s: TokenSession, now_secs: u64) -> bool {
+    if s.graph_token.trim().is_empty() { return false }
+    if s.expires_at_secs == 0u64 { return true }
+    now_secs + 60u64 < s.expires_at_secs
+}
+
+@derive(std.Json)
+pub struct AuthzTokensDto {
+    @std.Json(rename: "skypeToken") pub skype_token: str = ""
+    @std.Json(rename: "expiresIn") pub expires_in: u64 = 3600u64
+}
+
+@derive(std.Json)
+pub struct AuthzRegionGtmsDto {
+    @std.Json(rename: "chatServiceAfd") pub chat_service_afd: Option<str> = .None
+    @std.Json(rename: "chatServiceAggregator") pub chat_service_aggregator: Option<str> = .None
+    @std.Json(rename: "unifiedPresence") pub unified_presence: Option<str> = .None
+    @std.Json(rename: "calling_trouterUrl") pub trouter_url: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct AuthzResponseDto {
+    pub tokens: Option<AuthzTokensDto> = .None
+    @std.Json(rename: "regionGtms") pub region_gtms: Option<AuthzRegionGtmsDto> = .None
+}
+
+/// Performs the Teams `/api/authsvc/v1.0/authz` exchange to obtain a `skypeToken` and regional `regionGtms`.
+pub fn exchange_authz(
+    mut endpoints: ServiceEndpoints,
+    spaces_token: str,
+) -> (str, u64) needs { http.Client } fails { ApiError } {
+    if spaces_token.trim().is_empty() {
+        fail ApiError.Unauthorized
+    }
+    let req0 = http.ClientRequest.post(endpoints.authz_url)
+    let req1 = req0.with_bearer(spaces_token) catch { _ => fail ApiError.Validation { detail: "invalid bearer header" } }
+    let req = req1.with_header("Origin", "https://teams.cloud.microsoft") catch { _ => fail ApiError.Validation { detail: "invalid origin header" } }
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<AuthzResponseDto>() catch { _ => fail ApiError.Decode { detail: "invalid authz response json" } }
+    if dto.region_gtms is .Some(gtms) {
+        endpoints.apply_region_gtms(gtms.chat_service_afd, gtms.chat_service_aggregator, gtms.unified_presence, gtms.trouter_url)
+    }
+    let .Some(toks) = dto.tokens else {
+        fail ApiError.Decode { detail: "authz response missing tokens" }
+    }
+    if toks.skype_token.is_empty() {
+        fail ApiError.Decode { detail: "authz response empty skypeToken" }
+    }
+    (toks.skype_token, toks.expires_in)
+}

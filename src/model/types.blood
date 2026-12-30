@@ -1,0 +1,371 @@
+/// Core domain types for BloodyTeams: Teams (servers), Channels (sub-teams),
+/// Posts (threaded root messages), Replies, Reactions, Attachments, Users, and Presence.
+namespace bloodyteams.model
+
+/// User availability status reported by Microsoft Teams presence services.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PresenceStatus {
+    Available
+    Busy
+    DoNotDisturb
+    BeRightBack
+    Away
+    Offline
+}
+
+/// Parses a Teams availability string (case-insensitive) into a typed status.
+pub fn PresenceStatus.parse(raw: str) -> PresenceStatus {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "available" | "availableidle" => .Available
+        "busy" | "busyidle" | "inacall" | "inameeting" => .Busy
+        "donotdisturb" | "dnd" | "presenting" | "focusing" => .DoNotDisturb
+        "berightback" | "brb" => .BeRightBack
+        "away" | "offlineaway" => .Away
+        _ => .Offline
+    }
+}
+
+/// Returns the canonical Teams Presence API availability string.
+pub fn PresenceStatus.as_api_str(s: PresenceStatus) -> str {
+    match s {
+        .Available => "Available"
+        .Busy => "Busy"
+        .DoNotDisturb => "DoNotDisturb"
+        .BeRightBack => "BeRightBack"
+        .Away => "Away"
+        .Offline => "Offline"
+    }
+}
+
+/// Returns a concise label for UI badges.
+pub fn PresenceStatus.label(s: PresenceStatus) -> str {
+    match s {
+        .Available => "Online"
+        .Busy => "Busy"
+        .DoNotDisturb => "Do Not Disturb"
+        .BeRightBack => "Be Right Back"
+        .Away => "Away"
+        .Offline => "Offline"
+    }
+}
+
+/// Channel membership visibility kind (analogous to Discord public/private/shared channels).
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChannelKind {
+    Standard
+    Private
+    Shared
+}
+
+/// Parses a Microsoft Graph `membershipType` string.
+pub fn ChannelKind.parse(raw: str) -> ChannelKind {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "private" => .Private
+        "shared" => .Shared
+        _ => .Standard
+    }
+}
+
+/// Returns the channel prefix symbol used in the Discord-style sidebar.
+pub fn ChannelKind.prefix(k: ChannelKind) -> str {
+    match k {
+        .Standard => "#"
+        .Private => "🔒"
+        .Shared => "↗"
+    }
+}
+
+/// Importance level for a Teams channel post.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PostImportance {
+    Normal
+    High
+    Urgent
+}
+
+/// Parses a Teams post importance value.
+pub fn PostImportance.parse(raw: str) -> PostImportance {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "high" | "important" => .High
+        "urgent" => .Urgent
+        _ => .Normal
+    }
+}
+
+/// Returns the Microsoft Graph API importance string.
+pub fn PostImportance.as_api_str(imp: PostImportance) -> str {
+    match imp {
+        .Normal => "normal"
+        .High => "high"
+        .Urgent => "urgent"
+    }
+}
+
+/// User identity and presence profile.
+@derive(Eq, Show, std.Json)
+pub struct UserProfile {
+    pub id: str
+    pub display_name: str
+    pub mail: str = ""
+    pub title: str = ""
+    pub presence: PresenceStatus = PresenceStatus.Available
+}
+
+/// A Microsoft Team, displayed as a Discord-style "Server" on the left rail.
+@derive(Eq, Show, std.Json)
+pub struct Team {
+    pub id: str
+    pub display_name: str
+    pub description: str = ""
+    pub initials: str = ""
+    pub unread_count: u64 = 0u64
+    pub is_archived: bool = false
+    pub position: u64 = 0u64
+}
+
+/// A Channel (sub-team) inside a Team, displayed in the channel sidebar.
+@derive(Eq, Show, std.Json)
+pub struct Channel {
+    pub id: str
+    pub team_id: str
+    pub display_name: str
+    pub description: str = ""
+    pub kind: ChannelKind = ChannelKind.Standard
+    pub is_general: bool = false
+    pub is_pinned: bool = false
+    pub unread_count: u64 = 0u64
+    pub mention_count: u64 = 0u64
+    pub post_count: u64 = 0u64
+}
+
+/// Aggregated emoji reaction pill on a post or reply.
+@derive(Eq, Show, std.Json)
+pub struct Reaction {
+    pub key: str
+    pub count: u64
+    pub reacted_by_me: bool = false
+    pub users: Vec<str> = []
+}
+
+/// File or P2P attachment referenced by a post.
+@derive(Eq, Show, std.Json)
+pub struct Attachment {
+    pub id: str
+    pub name: str
+    pub content_type: str = "application/octet-stream"
+    pub url: str = ""
+    pub size_bytes: u64 = 0u64
+    pub is_p2p: bool = false
+    pub sha256_hex: str = ""
+}
+
+/// A threaded reply attached to a root channel post.
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub id: str
+    pub post_id: str
+    pub channel_id: str
+    pub sender_id: str
+    pub sender_name: str
+    pub created_at: str
+    pub edited_at: Option<str> = .None
+    pub deleted: bool = false
+    pub body_html: str = ""
+    pub body_text: str = ""
+    pub reactions: Vec<Reaction> = []
+}
+
+/// A top-level channel Post (title/subject + rich body + reactions + attachments + reply thread).
+@derive(Eq, Show, std.Json)
+pub struct Post {
+    pub id: str
+    pub team_id: str
+    pub channel_id: str
+    pub subject: str = ""
+    pub sender_id: str
+    pub sender_name: str
+    pub created_at: str
+    pub edited_at: Option<str> = .None
+    pub deleted: bool = false
+    pub importance: PostImportance = PostImportance.Normal
+    pub body_html: str = ""
+    pub body_text: str = ""
+    pub reactions: Vec<Reaction> = []
+    pub attachments: Vec<Attachment> = []
+    pub replies: Vec<Reply> = []
+    pub reply_count: u64 = 0u64
+    pub is_pinned: bool = false
+}
+
+/// Outgoing new-post draft held by the composer.
+@derive(Eq, Show)
+pub struct DraftPost {
+    pub subject: str = ""
+    pub body: str = ""
+    pub importance: PostImportance = PostImportance.Normal
+}
+
+/// Validation failure returned for malformed domain inputs.
+@derive(Eq, Show)
+pub enum ValidationError {
+    EmptyBody
+    SubjectTooLong { max: u64, actual: u64 }
+    BodyTooLong { max: u64, actual: u64 }
+    InvalidId { id: str }
+    InvalidReactionKey { key: str }
+}
+
+pub const MAX_SUBJECT_BYTES: u64 = 200u64
+pub const MAX_BODY_BYTES: u64 = 28000u64
+
+/// Computes 1-2 uppercase ASCII initials from a Team or User display name.
+pub fn compute_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let out = std.bytes.Bytes.new()
+    let take_next = true
+    let count: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '-' || b == '_' || b == '/' {
+            take_next = true
+        } else if take_next && count < 2 {
+            let up = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            if (up >= 'A' && up <= 'Z') || (up >= '0' && up <= '9') {
+                out.push_byte(up)
+                count += 1
+                take_next = false
+            }
+        }
+    }
+    if count == 0 { return "?" }
+    out.to_str() catch { _ => "?" }
+}
+
+/// Maps standard Teams reaction emotion keys to display glyphs.
+pub fn reaction_glyph(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "like" | "yes" => "👍"
+        "heart" => "❤️"
+        "laugh" => "😂"
+        "surprised" => "😮"
+        "sad" => "😢"
+        "angry" => "😡"
+        "fire" => "🔥"
+        "rocket" => "🚀"
+        "eyes" => "👀"
+        "celebrate" | "tada" => "🎉"
+        _ => key.clone()
+    }
+}
+
+/// Checks whether `key` is a safe, non-empty Teams reaction key (alphanumeric, `-`, `_`, `;`).
+pub fn is_valid_reaction_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ';'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Rejects control characters, path traversal (`..`, `/`, `\`), and empty strings in Teams entity IDs.
+pub fn is_valid_entity_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    if id.contains("..") || id.contains("/") || id.contains("\\") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < 0x21u8 || b == 0x7fu8 || b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+/// Checks whether an ID follows Teams channel thread format (`19:...@thread.tacv2` or `19:...@thread.skype`)
+/// or a valid simple mock ID.
+pub fn is_channel_thread_id(id: str) -> bool {
+    if !is_valid_entity_id(id) { return false }
+    id.starts_with("19:") && (id.ends_with("@thread.tacv2") || id.ends_with("@thread.skype"))
+}
+
+/// Validates a draft post before sending to the Teams API.
+pub fn validate_draft_post(subject: str, body: str) fails { ValidationError } {
+    let trimmed_body = body.trim()
+    if trimmed_body.is_empty() { fail ValidationError.EmptyBody }
+    if subject.len() > MAX_SUBJECT_BYTES {
+        fail ValidationError.SubjectTooLong { max: MAX_SUBJECT_BYTES, actual: subject.len() }
+    }
+    if body.len() > MAX_BODY_BYTES {
+        fail ValidationError.BodyTooLong { max: MAX_BODY_BYTES, actual: body.len() }
+    }
+}
+
+/// Formats an ISO-8601 / RFC 3339 timestamp (`2026-12-30T14:25:00Z`) into a compact `MM-DD HH:MM` string.
+pub fn format_timestamp_short(ts: str) -> str {
+    // Expects YYYY-MM-DDTHH:MM...
+    if ts.len() >= 16 && ts.byte(4) == '-' && ts.byte(7) == '-' && (ts.byte(10) == 'T' || ts.byte(10) == ' ') {
+        let date_part = ts[5..10]
+        let time_part = ts[11..16]
+        return "$date_part $time_part"
+    }
+    ts.clone()
+}
+
+/// Formats a byte size into human-readable units (B, KB, MB, GB).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 { return "$bytes B" }
+    if bytes < 1024u64 * 1024u64 {
+        let kb = bytes / 1024u64
+        let tenths = ((bytes % 1024u64) * 10u64) / 1024u64
+        return "$kb.$tenths KB"
+    }
+    if bytes < 1024u64 * 1024u64 * 1024u64 {
+        let mb = bytes / (1024u64 * 1024u64)
+        let tenths = ((bytes % (1024u64 * 1024u64)) * 10u64) / (1024u64 * 1024u64)
+        return "$mb.$tenths MB"
+    }
+    let gb = bytes / (1024u64 * 1024u64 * 1024u64)
+    let tenths = ((bytes % (1024u64 * 1024u64 * 1024u64)) * 10u64) / (1024u64 * 1024u64 * 1024u64)
+    "$gb.$tenths GB"
+}
+
+/// Toggles a user's reaction in-place on a reaction list, updating counts and removing zero-count pills.
+pub fn toggle_reaction_list(mut reactions: Vec<Reaction>, key: str, me_id: str) -> bool {
+    for i in 0..reactions.len() {
+        if reactions[i].key == key {
+            if reactions[i].reacted_by_me {
+                reactions[i].reacted_by_me = false
+                if reactions[i].count > 0 { reactions[i].count -= 1 }
+                let next_users: Vec<str> = []
+                for u in reactions[i].users {
+                    if u != me_id { next_users.push(u.clone()) }
+                }
+                reactions[i].users = move next_users
+                if reactions[i].count == 0 {
+                    let filtered: Vec<Reaction> = []
+                    for j in 0..reactions.len() {
+                        if j != i { filtered.push(reactions[j].clone()) }
+                    }
+                    reactions = move filtered
+                }
+                return false
+            } else {
+                reactions[i].reacted_by_me = true
+                reactions[i].count += 1
+                reactions[i].users.push(me_id.clone())
+                return true
+            }
+        }
+    }
+    reactions.push(Reaction {
+        key: key.clone()
+        count: 1u64
+        reacted_by_me: true
+        users: [me_id.clone()]
+    })
+    true
+}

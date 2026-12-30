@@ -1,0 +1,622 @@
+/// Typed Microsoft Teams HTTP API client over `pkg/http`.
+/// Talks Microsoft Graph v1.0 for Teams/Channels/Posts/Replies, chatsvc for reactions,
+/// and Presence v1 for availability — works identically against real endpoints, local mock
+/// servers, and zero-socket `http.Client.Stub` unit tests.
+namespace bloodyteams.api
+
+/// Typed API error surface covering authentication, authorization, throttling, transport,
+/// validation, and JSON decoding failures.
+@derive(Eq, Show)
+pub enum ApiError {
+    Unauthorized
+    Forbidden
+    NotFound { resource: str }
+    RateLimited { retry_after_secs: u64 }
+    ServerError { status: u16, detail: str }
+    Network { detail: str }
+    Decode { detail: str }
+    Validation { detail: str }
+}
+
+/// Converts a `pkg/http` `ClientError` into a typed `ApiError`.
+pub fn map_client_error(err: http.ClientError) -> ApiError {
+    let msg = "$err"
+    .Network { detail: move msg }
+}
+
+/// Validates HTTP response status codes, translating 401/403/404/429/5xx cleanly.
+pub fn check_http_status(resp: http.ClientResponse) fails { ApiError } {
+    let code = resp.status
+    if code >= 200u16 && code < 300u16 { return }
+    if code == 401u16 { fail ApiError.Unauthorized }
+    if code == 403u16 { fail ApiError.Forbidden }
+    if code == 404u16 { fail ApiError.NotFound { resource: "endpoint" } }
+    if code == 429u16 {
+        let retry = resp.retry_after_secs() ?? 5u64
+        fail ApiError.RateLimited { retry_after_secs: retry }
+    }
+    let body_txt = resp.text() catch { _ => "" }
+    fail ApiError.ServerError { status: code, detail: move body_txt }
+}
+
+// --- Microsoft Graph & Teams wire DTOs ---
+
+@derive(std.Json)
+pub struct GraphUserDto {
+    pub id: str = ""
+    @std.Json(rename: "displayName") pub display_name: str = ""
+    pub mail: str = ""
+    @std.Json(rename: "jobTitle") pub job_title: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphTeamDto {
+    pub id: str
+    @std.Json(rename: "displayName") pub display_name: str
+    pub description: str = ""
+    @std.Json(rename: "isArchived") pub is_archived: bool = false
+}
+
+@derive(std.Json)
+pub struct GraphTeamsListDto {
+    pub value: Vec<GraphTeamDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphChannelDto {
+    pub id: str
+    @std.Json(rename: "displayName") pub display_name: str
+    pub description: str = ""
+    @std.Json(rename: "membershipType") pub membership_type: str = "standard"
+}
+
+@derive(std.Json)
+pub struct GraphChannelsListDto {
+    pub value: Vec<GraphChannelDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphIdentityDto {
+    pub id: str = ""
+    @std.Json(rename: "displayName") pub display_name: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphFromDto {
+    pub user: Option<GraphIdentityDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphBodyDto {
+    @std.Json(rename: "contentType") pub content_type: str = "html"
+    pub content: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphReactionDto {
+    @std.Json(rename: "reactionType") pub reaction_type: str
+    pub user: Option<GraphFromDto> = .None
+}
+
+@derive(std.Json)
+pub struct GraphAttachmentDto {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(rename: "contentType") pub content_type: str = "reference"
+    @std.Json(rename: "contentUrl") pub content_url: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphReplyDto {
+    pub id: str
+    @std.Json(rename: "replyToId") pub reply_to_id: Option<str> = .None
+    @std.Json(rename: "createdDateTime") pub created_date_time: str = ""
+    @std.Json(rename: "lastEditedDateTime") pub last_edited_date_time: Option<str> = .None
+    @std.Json(rename: "deletedDateTime") pub deleted_date_time: Option<str> = .None
+    pub from: Option<GraphFromDto> = .None
+    pub body: Option<GraphBodyDto> = .None
+    pub reactions: Vec<GraphReactionDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphPostDto {
+    pub id: str
+    @std.Json(rename: "createdDateTime") pub created_date_time: str = ""
+    @std.Json(rename: "lastEditedDateTime") pub last_edited_date_time: Option<str> = .None
+    @std.Json(rename: "deletedDateTime") pub deleted_date_time: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub importance: str = "normal"
+    pub from: Option<GraphFromDto> = .None
+    pub body: Option<GraphBodyDto> = .None
+    pub reactions: Vec<GraphReactionDto> = []
+    pub attachments: Vec<GraphAttachmentDto> = []
+    pub replies: Vec<GraphReplyDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphPostsListDto {
+    pub value: Vec<GraphPostDto> = []
+}
+
+@derive(std.Json)
+pub struct GraphRepliesListDto {
+    pub value: Vec<GraphReplyDto> = []
+}
+
+@derive(std.Json)
+pub struct CreatePostPayload {
+    pub body: GraphBodyDto
+    @std.Json(omit_empty: true) pub subject: str = ""
+    @std.Json(omit_empty: true) pub importance: str = "normal"
+}
+
+@derive(std.Json)
+pub struct CreateReplyPayload {
+    pub body: GraphBodyDto
+}
+
+@derive(std.Json)
+pub struct EmotionValueDto {
+    pub key: str
+    @std.Json(omit_empty: true) pub value: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct EmotionPayload {
+    pub emotions: EmotionValueDto
+}
+
+@derive(std.Json)
+pub struct PresenceQueryItemDto {
+    pub mri: str
+}
+
+@derive(std.Json)
+pub struct PresenceDetailDto {
+    pub availability: str = "Offline"
+}
+
+@derive(std.Json)
+pub struct PresenceEntryDto {
+    pub mri: str
+    pub presence: Option<PresenceDetailDto> = .None
+}
+
+@derive(std.Json)
+pub struct ForceAvailabilityPayload {
+    pub availability: str
+}
+
+// --- DTO -> Domain conversion helpers ---
+
+priv fn aggregate_reactions(raw: Vec<GraphReactionDto>, me_id: str) -> Vec<bloodyteams.model.Reaction> {
+    let out: Vec<bloodyteams.model.Reaction> = []
+    for r in raw {
+        let key = r.reaction_type.trim()
+        // Filter Teams internal non-reaction annotations (`follow`, `star`, `acks`)
+        if key.is_empty() || key == "follow" || key == "star" || key == "acks" {
+            continue
+        }
+        let uid = match r.user {
+            .Some(f) => match f.user {
+                .Some(u) => u.id.clone()
+                .None => ""
+            }
+            .None => ""
+        }
+        let is_me = !me_id.is_empty() && uid == me_id
+        let merged = false
+        for i in 0..out.len() {
+            if out[i].key == key {
+                out[i].count += 1
+                if is_me { out[i].reacted_by_me = true }
+                if !uid.is_empty() { out[i].users.push(uid.clone()) }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            let users: Vec<str> = []
+            if !uid.is_empty() { users.push(uid.clone()) }
+            out.push(bloodyteams.model.Reaction {
+                key: key.clone()
+                count: 1u64
+                reacted_by_me: is_me
+                users: move users
+            })
+        }
+    }
+    out
+}
+
+priv fn convert_reply(move dto: GraphReplyDto, channel_id: str, fallback_post_id: str, me_id: str) -> bloodyteams.model.Reply {
+    let (sender_id, sender_name) = match dto.from {
+        .Some(f) => match f.user {
+            .Some(u) => (u.id.clone(), if u.display_name.is_empty() { "Unknown" } else { u.display_name.clone() })
+            .None => ("", "System")
+        }
+        .None => ("", "System")
+    }
+    let body_html = match dto.body {
+        .Some(b) => b.content.clone()
+        .None => ""
+    }
+    let body_text = bloodyteams.model.html_to_plain(body_html)
+    let pid = match dto.reply_to_id {
+        .Some(r) if !r.is_empty() => r.clone()
+        _ => fallback_post_id.clone()
+    }
+    bloodyteams.model.Reply {
+        id: dto.id
+        post_id: move pid
+        channel_id: channel_id.clone()
+        sender_id: move sender_id
+        sender_name: move sender_name
+        created_at: dto.created_date_time
+        edited_at: dto.last_edited_date_time
+        deleted: dto.deleted_date_time.is_some()
+        body_html: move body_html
+        body_text: move body_text
+        reactions: aggregate_reactions(dto.reactions, me_id)
+    }
+}
+
+priv fn convert_post(move dto: GraphPostDto, team_id: str, channel_id: str, me_id: str) -> bloodyteams.model.Post {
+    let (sender_id, sender_name) = match dto.from {
+        .Some(f) => match f.user {
+            .Some(u) => (u.id.clone(), if u.display_name.is_empty() { "Unknown" } else { u.display_name.clone() })
+            .None => ("", "System")
+        }
+        .None => ("", "System")
+    }
+    let body_html = match dto.body {
+        .Some(b) => b.content.clone()
+        .None => ""
+    }
+    let body_text = bloodyteams.model.html_to_plain(body_html)
+    let subject = match dto.subject {
+        .Some(s) => s.trim().clone()
+        .None => ""
+    }
+    let attachments: Vec<bloodyteams.model.Attachment> = []
+    for a in move dto.attachments {
+        attachments.push(bloodyteams.model.Attachment {
+            id: a.id
+            name: if a.name.is_empty() { "attachment" } else { a.name }
+            content_type: a.content_type
+            url: a.content_url
+        })
+    }
+    let replies: Vec<bloodyteams.model.Reply> = []
+    for r in move dto.replies {
+        replies.push(convert_reply(move r, channel_id, dto.id, me_id))
+    }
+    let reply_count = replies.len()
+    bloodyteams.model.Post {
+        id: dto.id
+        team_id: team_id.clone()
+        channel_id: channel_id.clone()
+        subject: move subject
+        sender_id: move sender_id
+        sender_name: move sender_name
+        created_at: dto.created_date_time
+        edited_at: dto.last_edited_date_time
+        deleted: dto.deleted_date_time.is_some()
+        importance: bloodyteams.model.PostImportance.parse(dto.importance)
+        body_html: move body_html
+        body_text: move body_text
+        reactions: aggregate_reactions(dto.reactions, me_id)
+        attachments: move attachments
+        replies: move replies
+        reply_count: reply_count
+        is_pinned: false
+    }
+}
+
+/// Microsoft Teams HTTP API client.
+@derive(Eq, Show)
+pub struct TeamsClient {
+    pub endpoints: ServiceEndpoints
+    pub bearer_token: str
+    pub me_id: str = ""
+}
+
+/// Constructs a client targeting a local mock server.
+pub fn TeamsClient.for_mock(base_url: str, token: str) -> TeamsClient {
+    TeamsClient {
+        endpoints: ServiceEndpoints.local_mock(base_url)
+        bearer_token: token.clone()
+        me_id: ""
+    }
+}
+
+priv fn TeamsClient.auth_headers(c: TeamsClient, move req: http.ClientRequest) -> http.ClientRequest fails { ApiError } {
+    if c.bearer_token.trim().is_empty() {
+        fail ApiError.Unauthorized
+    }
+    let r1 = req.with_bearer(c.bearer_token) catch { _ => fail ApiError.Validation { detail: "invalid bearer token" } }
+    let r2 = r1.with_header("Accept", "application/json") catch { _ => fail ApiError.Validation { detail: "invalid accept header" } }
+    r2.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 30_000 })
+}
+
+/// Fetches the signed-in user's profile (`GET /v1.0/me`).
+pub fn TeamsClient.fetch_me(c: TeamsClient) -> bloodyteams.model.UserProfile needs { http.Client } fails { ApiError } {
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.me_url()))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphUserDto>() catch { _ => fail ApiError.Decode { detail: "invalid /v1.0/me json" } }
+    if dto.id.is_empty() { fail ApiError.Decode { detail: "/v1.0/me missing id" } }
+    bloodyteams.model.UserProfile {
+        id: dto.id
+        display_name: if dto.display_name.is_empty() { "User" } else { dto.display_name }
+        mail: dto.mail
+        title: dto.job_title
+        presence: .Available
+    }
+}
+
+/// Lists all joined Teams ("Servers") (`GET /v1.0/me/joinedTeams`).
+pub fn TeamsClient.fetch_teams(c: TeamsClient) -> Vec<bloodyteams.model.Team> needs { http.Client } fails { ApiError } {
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.joined_teams_url()))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphTeamsListDto>() catch { _ => fail ApiError.Decode { detail: "invalid joinedTeams json" } }
+    let teams: Vec<bloodyteams.model.Team> = []
+    for i in 0..dto.value.len() {
+        let item = dto.value[i]
+        teams.push(bloodyteams.model.Team {
+            id: item.id.clone()
+            display_name: item.display_name.clone()
+            description: item.description.clone()
+            initials: bloodyteams.model.compute_initials(item.display_name)
+            unread_count: 0u64
+            is_archived: item.is_archived
+            position: i
+        })
+    }
+    teams
+}
+
+/// Lists all Channels (sub-teams) in a Team (`GET /v1.0/teams/{teamId}/channels`).
+pub fn TeamsClient.fetch_channels(c: TeamsClient, team_id: str) -> Vec<bloodyteams.model.Channel> needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id) {
+        fail ApiError.Validation { detail: "invalid team_id" }
+    }
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.team_channels_url(team_id)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphChannelsListDto>() catch { _ => fail ApiError.Decode { detail: "invalid channels json" } }
+    let channels: Vec<bloodyteams.model.Channel> = []
+    for ch in dto.value {
+        let is_gen = std.text.ascii_lower_str(ch.display_name.trim()) == "general"
+        channels.push(bloodyteams.model.Channel {
+            id: ch.id.clone()
+            team_id: team_id.clone()
+            display_name: ch.display_name.clone()
+            description: ch.description.clone()
+            kind: bloodyteams.model.ChannelKind.parse(ch.membership_type)
+            is_general: is_gen
+        })
+    }
+    channels
+}
+
+/// Fetches channel posts with expanded replies (`GET /v1.0/teams/{t}/channels/{c}/messages?$top=N&$expand=replies`).
+pub fn TeamsClient.fetch_posts(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    top: u64,
+) -> Vec<bloodyteams.model.Post> needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id) || !bloodyteams.model.is_valid_entity_id(channel_id) {
+        fail ApiError.Validation { detail: "invalid team_id or channel_id" }
+    }
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.channel_posts_url(team_id, channel_id, top)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphPostsListDto>() catch { _ => fail ApiError.Decode { detail: "invalid channel posts json" } }
+    let posts: Vec<bloodyteams.model.Post> = []
+    for p in move dto.value {
+        posts.push(convert_post(move p, team_id, channel_id, c.me_id))
+    }
+    posts
+}
+
+/// Fetches replies for a specific channel post (`GET .../messages/{postId}/replies`).
+pub fn TeamsClient.fetch_replies(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    post_id: str,
+) -> Vec<bloodyteams.model.Reply> needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id)
+        || !bloodyteams.model.is_valid_entity_id(channel_id)
+        || !bloodyteams.model.is_valid_entity_id(post_id) {
+        fail ApiError.Validation { detail: "invalid identifier" }
+    }
+    let req = c.auth_headers(http.ClientRequest.get(c.endpoints.post_replies_url(team_id, channel_id, post_id)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphRepliesListDto>() catch { _ => fail ApiError.Decode { detail: "invalid replies json" } }
+    let replies: Vec<bloodyteams.model.Reply> = []
+    for r in move dto.value {
+        replies.push(convert_reply(move r, channel_id, post_id, c.me_id))
+    }
+    replies
+}
+
+/// Publishes a new top-level channel Post (`POST /v1.0/teams/{t}/channels/{c}/messages`).
+pub fn TeamsClient.create_post(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    subject: str,
+    body_md: str,
+    importance: bloodyteams.model.PostImportance,
+) -> bloodyteams.model.Post needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id) || !bloodyteams.model.is_valid_entity_id(channel_id) {
+        fail ApiError.Validation { detail: "invalid team_id or channel_id" }
+    }
+    bloodyteams.model.validate_draft_post(subject, body_md) catch { e =>
+        fail ApiError.Validation { detail: "$e" }
+    }
+    let html_body = bloodyteams.model.markdown_to_teams_html(body_md)
+    let payload = CreatePostPayload {
+        body: GraphBodyDto { content_type: "html", content: move html_body }
+        subject: subject.trim().clone()
+        importance: importance.as_api_str()
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.channel_create_post_url(team_id, channel_id)).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphPostDto>() catch { _ => fail ApiError.Decode { detail: "invalid created post json" } }
+    convert_post(move dto, team_id, channel_id, c.me_id)
+}
+
+/// Replies to an existing channel Post (`POST .../messages/{postId}/replies`).
+pub fn TeamsClient.create_reply(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    post_id: str,
+    body_md: str,
+) -> bloodyteams.model.Reply needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id)
+        || !bloodyteams.model.is_valid_entity_id(channel_id)
+        || !bloodyteams.model.is_valid_entity_id(post_id) {
+        fail ApiError.Validation { detail: "invalid identifier" }
+    }
+    bloodyteams.model.validate_draft_post("", body_md) catch { e =>
+        fail ApiError.Validation { detail: "$e" }
+    }
+    let html_body = bloodyteams.model.markdown_to_teams_html(body_md)
+    let payload = CreateReplyPayload {
+        body: GraphBodyDto { content_type: "html", content: move html_body }
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.post_replies_url(team_id, channel_id, post_id)).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphReplyDto>() catch { _ => fail ApiError.Decode { detail: "invalid created reply json" } }
+    convert_reply(move dto, channel_id, post_id, c.me_id)
+}
+
+/// Edits an existing channel Post (`PATCH .../messages/{postId}`).
+pub fn TeamsClient.edit_post(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    post_id: str,
+    subject: str,
+    body_md: str,
+) -> bloodyteams.model.Post needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id)
+        || !bloodyteams.model.is_valid_entity_id(channel_id)
+        || !bloodyteams.model.is_valid_entity_id(post_id) {
+        fail ApiError.Validation { detail: "invalid identifier" }
+    }
+    bloodyteams.model.validate_draft_post(subject, body_md) catch { e =>
+        fail ApiError.Validation { detail: "$e" }
+    }
+    let html_body = bloodyteams.model.markdown_to_teams_html(body_md)
+    let payload = CreatePostPayload {
+        body: GraphBodyDto { content_type: "html", content: move html_body }
+        subject: subject.trim().clone()
+        importance: "normal"
+    }
+    let req = c.auth_headers(http.ClientRequest.patch(c.endpoints.post_item_url(team_id, channel_id, post_id)).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let dto = resp.json<GraphPostDto>() catch { _ => fail ApiError.Decode { detail: "invalid edited post json" } }
+    convert_post(move dto, team_id, channel_id, c.me_id)
+}
+
+/// Soft-deletes a channel Post (`POST .../messages/{postId}/softDelete`).
+pub fn TeamsClient.delete_post(
+    c: TeamsClient,
+    team_id: str,
+    channel_id: str,
+    post_id: str,
+) needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(team_id)
+        || !bloodyteams.model.is_valid_entity_id(channel_id)
+        || !bloodyteams.model.is_valid_entity_id(post_id) {
+        fail ApiError.Validation { detail: "invalid identifier" }
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.post_soft_delete_url(team_id, channel_id, post_id)))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}
+
+/// Adds or removes a reaction on a post via Teams chatsvc emotions endpoint.
+pub fn TeamsClient.set_reaction(
+    c: TeamsClient,
+    channel_id: str,
+    post_id: str,
+    reaction_key: str,
+    add: bool,
+    now_ms: u64,
+) needs { http.Client } fails { ApiError } {
+    if !bloodyteams.model.is_valid_entity_id(channel_id) || !bloodyteams.model.is_valid_entity_id(post_id) {
+        fail ApiError.Validation { detail: "invalid channel_id or post_id" }
+    }
+    if !bloodyteams.model.is_valid_reaction_key(reaction_key) {
+        fail ApiError.Validation { detail: "invalid reaction key" }
+    }
+    let url = c.endpoints.chatsvc_emotions_url(channel_id, post_id)
+    let payload = EmotionPayload {
+        emotions: EmotionValueDto {
+            key: reaction_key.clone()
+            value: if add { .Some(now_ms) } else { .None }
+        }
+    }
+    let base_req = if add {
+        http.ClientRequest.put(url).with_json(payload)
+    } else {
+        http.ClientRequest.delete(url).with_json(payload)
+    }
+    let req = c.auth_headers(move base_req)?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}
+
+/// Batch-fetches user presence statuses (`POST {presence_base}/presence/getpresence/`).
+pub fn TeamsClient.fetch_presence(
+    c: TeamsClient,
+    user_ids: Vec<str>,
+) -> Vec<(str, bloodyteams.model.PresenceStatus)> needs { http.Client } fails { ApiError } {
+    if user_ids.is_empty() { return [] }
+    let items: Vec<PresenceQueryItemDto> = []
+    for uid in user_ids {
+        let mri = if uid.starts_with("8:") { uid.clone() } else { "8:orgid:$uid" }
+        items.push(PresenceQueryItemDto { mri: move mri })
+    }
+    let req = c.auth_headers(http.ClientRequest.post(c.endpoints.presence_batch_url()).with_json(items))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+    let entries = resp.json<Vec<PresenceEntryDto>>() catch { _ => fail ApiError.Decode { detail: "invalid presence json" } }
+    let out: Vec<(str, bloodyteams.model.PresenceStatus)> = []
+    for entry in entries {
+        let raw_uid = if entry.mri.starts_with("8:orgid:") {
+            entry.mri[8..entry.mri.len()].clone()
+        } else {
+            entry.mri.clone()
+        }
+        let status = match entry.presence {
+            .Some(p) => bloodyteams.model.PresenceStatus.parse(p.availability)
+            .None => bloodyteams.model.PresenceStatus.Offline
+        }
+        out.push((move raw_uid, status))
+    }
+    out
+}
+
+/// Updates the signed-in user's availability (`PUT {presence_base}/me/forceavailability/`).
+pub fn TeamsClient.set_my_presence(
+    c: TeamsClient,
+    status: bloodyteams.model.PresenceStatus,
+) needs { http.Client } fails { ApiError } {
+    let payload = ForceAvailabilityPayload { availability: status.as_api_str() }
+    let req = c.auth_headers(http.ClientRequest.put(c.endpoints.presence_self_url()).with_json(payload))?
+    let resp = http.Client.execute(req) catch { e => fail map_client_error(e) }
+    check_http_status(resp)?
+}

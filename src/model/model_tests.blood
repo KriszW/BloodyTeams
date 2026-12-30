@@ -1,0 +1,139 @@
+/// Unit tests for domain models, validation, and HTML/Markdown rich-text codec
+/// covering happy, sad, and bad/malicious paths.
+namespace bloodyteams.model
+
+// --- Happy paths ---
+
+test "compute_initials extracts two uppercase letters for multi-word team names" {
+    assert compute_initials("Core Engineering") == "CE"
+    assert compute_initials("red-ops") == "RO"
+    assert compute_initials("Design") == "D"
+    assert compute_initials("Platform_Reliability_Squad") == "PR"
+}
+
+test "PresenceStatus parses Teams availability variants and round-trips canonical strings" {
+    assert PresenceStatus.parse("Available") == .Available
+    assert PresenceStatus.parse("InAMeeting") == .Busy
+    assert PresenceStatus.parse("DoNotDisturb") == .DoNotDisturb
+    assert PresenceStatus.parse("BeRightBack") == .BeRightBack
+    assert PresenceStatus.parse("Away") == .Away
+    assert PresenceStatus.parse("Offline") == .Offline
+    assert PresenceStatus.DoNotDisturb.as_api_str() == "DoNotDisturb"
+    assert PresenceStatus.Available.label() == "Online"
+}
+
+test "ChannelKind and PostImportance parse canonical strings" {
+    assert ChannelKind.parse("standard") == .Standard
+    assert ChannelKind.parse("private") == .Private
+    assert ChannelKind.parse("shared") == .Shared
+    assert ChannelKind.Private.prefix() == "🔒"
+    assert PostImportance.parse("high") == .High
+    assert PostImportance.parse("urgent") == .Urgent
+    assert PostImportance.Urgent.as_api_str() == "urgent"
+}
+
+test "toggle_reaction_list adds, increments, decrements, and removes zero-count pills" {
+    let list: Vec<Reaction> = [
+        Reaction { key: "like", count: 1u64, reacted_by_me: false, users: ["u-other"] }
+    ]
+    let added = toggle_reaction_list(mut list, "like", "u-me")
+    assert added && list.len() == 1 && list[0].count == 2u64 && list[0].reacted_by_me
+
+    let removed = toggle_reaction_list(mut list, "like", "u-me")
+    assert !removed && list.len() == 1 && list[0].count == 1u64 && !list[0].reacted_by_me
+
+    let added_new = toggle_reaction_list(mut list, "fire", "u-me")
+    assert added_new && list.len() == 2 && list[1].key == "fire" && list[1].count == 1u64
+
+    let removed_new = toggle_reaction_list(mut list, "fire", "u-me")
+    assert !removed_new && list.len() == 1
+}
+
+test "html_to_plain converts Teams paragraphs, mentions, quotes, and entities" {
+    let raw = "<p>Hello <at id=\"0\">Alice</at> &amp; team!</p><p>Check &lt;config&gt;.</p>"
+    let plain = html_to_plain(raw)
+    assert plain == "Hello @Alice & team!\nCheck <config>."
+}
+
+test "markdown_to_teams_html formats paragraphs, bold, inline code, code blocks, and safe links" {
+    let md_src = "Ship **v1.0** using `blood build`.\n\n[Docs](https://blood-lang.org)\n\n```\nlet x = 1 < 2\n```"
+    let encoded = markdown_to_teams_html(md_src)
+    assert encoded.contains("<p>Ship <strong>v1.0</strong> using <code>blood build</code>.</p>")
+    assert encoded.contains("<p>&nbsp;</p>")
+    assert encoded.contains("<a href=\"https://blood-lang.org\">Docs</a>")
+    assert encoded.contains("<pre><code>let x = 1 &lt; 2\n</code></pre>")
+}
+
+test "extract_mentions finds unique handles without duplicates" {
+    let handles = extract_mentions("cc @alice and @bob-dev plus @alice again (not email foo@bar.com)")
+    assert handles.len() == 2
+    assert handles[0] == "alice"
+    assert handles[1] == "bob-dev"
+}
+
+test "format_timestamp_short and format_bytes format human-readable values" {
+    assert format_timestamp_short("2026-12-30T14:25:00Z") == "12-30 14:25"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(2048u64) == "2.0 KB"
+    assert format_bytes(5u64 * 1024u64 * 1024u64) == "5.0 MB"
+}
+
+// --- Sad paths ---
+
+test "sad: empty or whitespace names and unknown presence degrade safely" {
+    assert compute_initials("   ") == "?"
+    assert compute_initials("---") == "?"
+    assert PresenceStatus.parse("unknown-state") == .Offline
+    assert html_to_plain("") == ""
+    assert markdown_to_teams_html("   \n  ") == ""
+    assert format_timestamp_short("just now") == "just now"
+}
+
+test "sad: validate_draft_post rejects empty body" {
+    let res = try validate_draft_post("Valid Subject", "   \n\t ")
+    assert res == .Err(ValidationError.EmptyBody)
+}
+
+// --- Bad / Adversarial paths ---
+
+test "bad: validate_draft_post rejects oversized subject and body" {
+    let big_subj = ""
+    for _ in 0..250 { big_subj.push("A") }
+    let res = try validate_draft_post(big_subj, "ok body")
+    assert res is .Err(ValidationError.SubjectTooLong { .. })
+}
+
+test "bad: entity and reaction validators reject traversal, injection, and control bytes" {
+    assert !is_valid_entity_id("")
+    assert !is_valid_entity_id("../secret")
+    assert !is_valid_entity_id("team/../../etc")
+    assert !is_valid_entity_id("id?admin=true")
+    assert !is_valid_entity_id("id#fragment")
+    assert !is_valid_entity_id("bad id with spaces")
+    assert is_channel_thread_id("19:engineering@thread.tacv2")
+    assert !is_channel_thread_id("19:../escape@thread.tacv2")
+
+    assert is_valid_reaction_key("like")
+    assert is_valid_reaction_key("yes-tone2")
+    assert !is_valid_reaction_key("")
+    assert !is_valid_reaction_key("like\"><script>")
+    assert !is_valid_reaction_key("bad key")
+}
+
+test "bad: html_to_plain strips script/style injection and survives unclosed tags" {
+    let xss = "<p>Safe</p><script>alert('xss')</script><style>body{display:none}</style><p>End < unclosed"
+    let plain = html_to_plain(xss)
+    assert !plain.contains("alert")
+    assert !plain.contains("display:none")
+    assert plain.contains("Safe")
+    assert plain.contains("End < unclosed")
+}
+
+test "bad: markdown_to_teams_html neutralizes javascript: links and raw HTML tags" {
+    let attack = "Click [evil](javascript:alert(1)) or <img src=x onerror=alert(1)>"
+    let encoded = markdown_to_teams_html(attack)
+    assert !encoded.contains("javascript:")
+    assert !encoded.contains("<img")
+    assert encoded.contains("&lt;img")
+    assert encoded.contains("evil")
+}
