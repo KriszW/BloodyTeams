@@ -1,0 +1,136 @@
+/// Comprehensive unit, scaling, and property tests for Preview 3:
+/// 3-Tier Hybrid Universal Fuzzy Search (Bitmask + Trigram + Radix Trie + Smith-Waterman DP).
+namespace bloodyteams.search
+
+priv fn build_sample_index() -> SearchIndex {
+    let db = bloodyteams.mock.MockTeamsDb.seeded()
+    let idx = SearchIndex.new()
+    idx.rebuild_workspace(
+        db.teams,
+        db.channels,
+        db.posts,
+        db.users,
+        [("release-notes-v0.1.tar.gz", "Maya Lin"), ("crimson-design-kit.fig", "Sora Patel")],
+    )
+    idx
+}
+
+// --- Happy paths ---
+
+test "happy: universal fuzzy search finds Teams, Channels, Posts, Replies, Users, and P2P Files" {
+    let idx = build_sample_index()
+    assert idx.len() >= 15u64
+
+    // Fuzzy subsequence match on channel + post (`arch`)
+    let arch_hits = idx.query("arch", .All, 20u64)
+    assert !arch_hits.is_empty()
+    assert arch_hits[0].kind == .Channel && arch_hits[0].title == "#architecture"
+
+    // Shorthand `#` narrows strictly to Channels and ranks `#incident-response` #1
+    let chan_hits = idx.query("#inc", .All, 10u64)
+    assert !chan_hits.is_empty() && chan_hits[0].kind == .Channel && chan_hits[0].title == "#incident-response"
+    for h in chan_hits { assert h.kind == .Channel }
+
+    // Shorthand `@` narrows strictly to Users and ranks `@Maya Lin` #1
+    let user_hits = idx.query("@maya", .All, 10u64)
+    assert !user_hits.is_empty() && user_hits[0].kind == .User && user_hits[0].title == "@Maya Lin"
+    for h in user_hits { assert h.kind == .User }
+
+    // Exact substring `'trigram` exercises trigram posting intersection!
+    let tri_hits = idx.query("'trigram", .All, 10u64)
+    assert !tri_hits.is_empty()
+    assert idx.last_stats.trigram_candidates >= 1u64
+
+    // Multi-term + negation `!` excludes matching docs
+    let filtered = idx.query("release !partner", .All, 20u64)
+    for h in filtered {
+        assert h.team_id != "team-partner"
+    }
+
+    // P2P Files are searchable too
+    let file_hits = idx.query("crimson", .Files, 10u64)
+    assert !file_hits.is_empty() && file_hits[0].kind == .File
+}
+
+test "happy: Radix Trie prefix_lookup returns instant prefix matches" {
+    let idx = build_sample_index()
+    let ids = idx.prefix_lookup("trouter", 10u64)
+    assert !ids.is_empty()
+    let zero_hits = idx.prefix_lookup("zzzznonexistent", 10u64)
+    assert zero_hits.is_empty()
+}
+
+test "happy: bitmask prefilter rejects overwhelming majority of 500 documents on selective query" {
+    let idx = SearchIndex.new()
+    for i in 0..500u64 {
+        let _ = idx.add(.Post, "t-1", "c-1", "p-$i", "Weekly status update $i", "by engineer", "routine checkpoint number $i")
+    }
+    let _ = idx.add(.Post, "t-1", "c-1", "p-needle", "Quantum Cryptography Proposal", "by Maya", "post-quantum zero-knowledge lattice")
+
+    let hits = idx.query("qzk", .All, 10u64)
+    assert hits.len() == 1 && hits[0].post_id == "p-needle"
+    // Bitmask prefilter must have rejected > 490 of the 500 routine docs in O(1) each!
+    assert idx.last_stats.bitmask_rejected >= 490u64
+    assert idx.last_stats.dp_scored <= 10u64
+}
+
+// --- Property Test: Zero False Negatives vs Brute-Force Linear Scan ---
+
+test "property: bitmask-accelerated fuzzy index never misses any match found by brute-force fuzzy.Matcher" {
+    verify.property(seed: 20261230u64, trials: 60u64) { mut t =>
+        let vocab: Vec<str> = [
+            "alpha", "crimson", "trouter", "channel", "blood", "kernel", "socket",
+            "post", "thread", "reply", "search", "trigram", "radix", "fuzzy", "vim",
+        ]
+        let idx = SearchIndex.new()
+        let doc_count = 6u64 + t.pick(12u64)
+        for i in 0..doc_count {
+            let w1 = vocab[t.pick(vocab.len())]
+            let w2 = vocab[t.pick(vocab.len())]
+            let _ = idx.add(.Post, "t", "c", "p-$i", "$w1 $w2", "sub", "$w2-$i")
+        }
+        let q_word = vocab[t.pick(vocab.len())]
+        let query = if q_word.len() >= 3 { q_word[0..3].clone() } else { q_word.clone() }
+
+        let indexed_hits = idx.query(query, .All, 100u64)
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let brute_count: u64 = 0u64
+        for d in idx.docs {
+            if matcher.score_only(query, d.haystack).is_some() {
+                brute_count += 1
+            }
+        }
+        indexed_hits.len() == brute_count
+    }
+}
+
+// --- Sad paths ---
+
+test "sad: empty index, empty query, and absent terms degrade cleanly" {
+    let empty = SearchIndex.new()
+    assert empty.query("anything", .All, 10u64).is_empty()
+    assert empty.prefix_lookup("any", 10u64).is_empty()
+
+    let idx = build_sample_index()
+    assert !idx.query("   ", .All, 5u64).is_empty()
+    assert idx.query("   ", .All, 5u64).len() <= 5u64
+    assert idx.query("xyzzy_no_match_ever", .All, 10u64).is_empty()
+    assert idx.query("'xyzzy_absent_trigram", .All, 10u64).is_empty()
+    assert idx.last_stats.trigram_candidates == 0u64
+}
+
+// --- Bad / Adversarial paths ---
+
+test "bad: Unicode, punctuation-only, and degenerate negation queries never trap" {
+    let idx = build_sample_index()
+    let _ = idx.add(.Post, "t-u", "c-u", "p-u", "Budapest Üdvözlet 🚀", "by Krisz", "árvíztűrő tükörfúrógép")
+    let uni_hits = idx.query("Üdv", .All, 10u64)
+    assert !uni_hits.is_empty()
+
+    // Degenerate punctuation / symbols never trap or overflow
+    let _ = idx.query("!", .All, 10u64)
+    let _ = idx.query("#", .All, 10u64)
+    let _ = idx.query("@", .All, 10u64)
+    let _ = idx.query("'", .All, 10u64)
+    assert idx.query("@@@###$$$", .All, 10u64).is_empty()
+}

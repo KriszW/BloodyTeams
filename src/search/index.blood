@@ -1,0 +1,579 @@
+/// Preview Feature 3: Sub-millisecond Universal Fuzzy Search Engine.
+///
+/// Hybrid 3-tier architecture indexing everything visible in BloodyTeams
+/// (Teams, Channels, Posts, Replies, Users, and P2P Shared Files):
+///   1. 64-bit ASCII Character-Set Bitmask prefilter — O(1) single-instruction rejection.
+///   2. Adaptive Radix Trie (`trie.RadixMap`) for O(k) prefix lookups + Inverted Trigram
+///      Posting Index (`Map<u32, Vec<u64>>`) for exact/quoted term narrowing.
+///   3. Smith-Waterman Gotoh DP (`fuzzy.Matcher`) for optimal ranking and match-position highlights.
+namespace bloodyteams.search
+
+/// Kind of visible workspace object indexed for universal search.
+@derive(Copy, Eq, Show)
+pub enum EntityKind {
+    Team
+    Channel
+    Post
+    Reply
+    User
+    File
+}
+
+/// Short display badge for search result rows.
+pub fn EntityKind.badge(k: EntityKind) -> str {
+    match k {
+        .Team => "TEAM"
+        .Channel => "CHAN"
+        .Post => "POST"
+        .Reply => "REPLY"
+        .User => "USER"
+        .File => "P2P"
+    }
+}
+
+/// Priority score bonus favoring high-signal navigation targets (Channels/Teams/Post titles).
+pub fn EntityKind.boost(k: EntityKind) -> i64 {
+    match k {
+        .Channel => 35i64
+        .Team => 30i64
+        .Post => 20i64
+        .User => 18i64
+        .File => 15i64
+        .Reply => 8i64
+    }
+}
+
+/// Optional category filter applied to search queries.
+@derive(Copy, Eq, Show)
+pub enum SearchFilter {
+    All
+    Teams
+    Channels
+    Posts
+    Users
+    Files
+}
+
+/// A single searchable document representing any visible item in the workspace.
+@derive(Eq, Show)
+pub struct SearchDoc {
+    pub doc_id: u64
+    pub kind: EntityKind
+    pub team_id: str
+    pub channel_id: str
+    pub post_id: str
+    pub title: str
+    pub subtitle: str
+    pub haystack: str
+    pub lower_haystack: str
+    pub char_mask: u64
+}
+
+/// Ranked fuzzy search match with highlight byte positions in `title`.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub doc_id: u64
+    pub kind: EntityKind
+    pub team_id: str
+    pub channel_id: str
+    pub post_id: str
+    pub title: str
+    pub subtitle: str
+    pub score: i64
+    pub title_positions: Vec<u64>
+}
+
+/// Diagnostic telemetry from a search query (useful for benchmarking & preview inspection).
+@derive(Copy, Eq, Show)
+pub struct SearchStats {
+    pub total_docs: u64 = 0u64
+    pub bitmask_rejected: u64 = 0u64
+    pub trigram_candidates: u64 = 0u64
+    pub dp_scored: u64 = 0u64
+    pub hits_returned: u64 = 0u64
+}
+
+/// Computes a 64-bit ASCII character-presence signature bitmask in O(len).
+/// Maps: `a-z` -> 0..25, `0-9` -> 26..35, common symbols -> 36..43, non-ASCII -> bit 63.
+pub fn compute_char_mask(s: str) -> u64 {
+    let mask: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let bit: u64 = if b >= 'a' && b <= 'z' {
+            (b - 'a').to_u64()
+        } else if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_u64()
+        } else if b >= '0' && b <= '9' {
+            26u64 + (b - '0').to_u64()
+        } else if b == '_' { 36u64 }
+        else if b == '-' { 37u64 }
+        else if b == '.' { 38u64 }
+        else if b == '@' { 39u64 }
+        else if b == '#' { 40u64 }
+        else if b == '/' { 41u64 }
+        else if b == ':' { 42u64 }
+        else if b >= 0x80u8 { 63u64 }
+        else { 64u64 }
+
+        if bit < 64u64 {
+            mask = mask | (1u64 << bit)
+        }
+    }
+    mask
+}
+
+/// Packs 3 lowercase ASCII bytes into a 24-bit trigram key.
+priv fn pack_trigram(a: u8, b: u8, c: u8) -> u32 {
+    ((a.to_u32()) << 16u32) | ((b.to_u32()) << 8u32) | (c.to_u32())
+}
+
+/// Extracts lowercase alphanumeric/symbol tokens from `text` for Radix Trie prefix indexing.
+priv fn extract_tokens(lower: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            let b = lower.byte(i)
+            let is_sep = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ';' || b == '(' || b == ')'
+            if !is_sep { break }
+            i += 1
+        }
+        let start = i
+        while i < n {
+            let b = lower.byte(i)
+            let is_sep = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ';' || b == '(' || b == ')'
+            if is_sep { break }
+            i += 1
+        }
+        if i > start {
+            let tok = lower[start..i].clone()
+            if tok.len() >= 2 && tok.len() <= 48 && !tokens.contains(tok) {
+                tokens.push(move tok)
+            }
+        }
+    }
+    tokens
+}
+
+/// Hybrid 3-tier universal fuzzy search index.
+pub struct SearchIndex {
+    pub docs: Vec<SearchDoc>
+    pub trigrams: Map<u32, Vec<u64>>
+    pub prefix_trie: trie.RadixMap<Vec<u64>>
+    pub last_stats: SearchStats
+}
+
+/// Creates an empty search index.
+pub fn SearchIndex.new() -> SearchIndex {
+    SearchIndex {
+        docs: []
+        trigrams: Map.new<u32, Vec<u64>>()
+        prefix_trie: trie.RadixMap.new<Vec<u64>>()
+        last_stats: SearchStats {}
+    }
+}
+
+/// Clears all documents and secondary index structures.
+pub fn SearchIndex.clear(mut idx: SearchIndex) {
+    idx.docs.clear()
+    idx.trigrams = Map.new<u32, Vec<u64>>()
+    idx.prefix_trie.clear()
+    idx.last_stats = SearchStats {}
+}
+
+/// Returns the total number of indexed documents.
+pub fn SearchIndex.len(idx: SearchIndex) -> u64 {
+    idx.docs.len()
+}
+
+priv fn push_unique_doc_id(mut list: Vec<u64>, doc_id: u64) {
+    if !list.is_empty() && list[list.len() - 1] == doc_id { return }
+    list.push(doc_id)
+}
+
+/// Adds a searchable document and updates the bitmask, trigram posting lists, and radix trie.
+pub fn SearchIndex.add(
+    mut idx: SearchIndex,
+    kind: EntityKind,
+    team_id: str,
+    channel_id: str,
+    post_id: str,
+    title: str,
+    subtitle: str,
+    extra_text: str,
+) -> u64 {
+    let doc_id = idx.docs.len()
+    let haystack = if extra_text.is_empty() {
+        "$title $subtitle"
+    } else {
+        "$title $subtitle $extra_text"
+    }
+    let lower = std.text.ascii_lower_str(haystack)
+    let mask = compute_char_mask(lower)
+
+    // 1. Update inverted trigram posting lists (ASCII contiguous trigrams)
+    if lower.len() >= 3 {
+        let limit = lower.len() - 2
+        for i in 0..limit {
+            let a = lower.byte(i)
+            let b = lower.byte(i + 1)
+            let c = lower.byte(i + 2)
+            if a < 0x80u8 && b < 0x80u8 && c < 0x80u8 && a != ' ' && b != ' ' && c != ' ' {
+                let tri = pack_trigram(a, b, c)
+                match idx.trigrams.lookup(tri) {
+                    .Some(posting) => {
+                        push_unique_doc_id(mut posting, doc_id)
+                        idx.trigrams.insert(tri, move posting)
+                    }
+                    .None => {
+                        idx.trigrams.insert(tri, [doc_id])
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Update adaptive Radix Trie with lowercase tokens for O(k) prefix lookups
+    let tokens = extract_tokens(lower)
+    for tok in move tokens {
+        let tok_bytes = std.bytes.of_str(tok)
+        match idx.prefix_trie.get_cloned(tok_bytes.view_of()) {
+            .Some(ids) => {
+                push_unique_doc_id(mut ids, doc_id)
+                idx.prefix_trie.insert_str(tok, move ids)
+            }
+            .None => {
+                idx.prefix_trie.insert_str(tok, [doc_id])
+            }
+        }
+    }
+
+    idx.docs.push(SearchDoc {
+        doc_id
+        kind
+        team_id: team_id.clone()
+        channel_id: channel_id.clone()
+        post_id: post_id.clone()
+        title: title.clone()
+        subtitle: subtitle.clone()
+        haystack: move haystack
+        lower_haystack: move lower
+        char_mask: mask
+    })
+    doc_id
+}
+
+/// Bulk-rebuilds the universal search index from all visible Teams, Channels, Posts, Replies, Users, and Files.
+pub fn SearchIndex.rebuild_workspace(
+    mut idx: SearchIndex,
+    teams: Vec<bloodyteams.model.Team>,
+    channels: Vec<bloodyteams.model.Channel>,
+    posts: Vec<bloodyteams.model.Post>,
+    users: Vec<bloodyteams.model.UserProfile>,
+    file_names: Vec<(str, str)>,
+) {
+    idx.clear()
+    for t in teams {
+        let _ = idx.add(.Team, t.id, "", "", t.display_name, t.description, t.initials)
+    }
+    for ch in channels {
+        let team_label = ""
+        for t in teams {
+            if t.id == ch.team_id { team_label = t.display_name.clone(); break }
+        }
+        let _ = idx.add(.Channel, ch.team_id, ch.id, "", "#${ch.display_name}", ch.description, "${ch.display_name} $team_label")
+    }
+    for p in posts {
+        let title = if p.subject.is_empty() { p.body_text.clone() } else { p.subject.clone() }
+        let team_label = ""
+        for t in teams {
+            if t.id == p.team_id { team_label = t.display_name.clone(); break }
+        }
+        let chan_label = ""
+        for ch in channels {
+            if ch.id == p.channel_id { chan_label = ch.display_name.clone(); break }
+        }
+        let _ = idx.add(.Post, p.team_id, p.channel_id, p.id, title, "by ${p.sender_name} · #$chan_label", "${p.body_text} $team_label $chan_label")
+        for rep in p.replies {
+            let _ = idx.add(.Reply, p.team_id, p.channel_id, p.id, "Reply by ${rep.sender_name}", p.subject, "${rep.body_text} $team_label $chan_label")
+        }
+        for att in p.attachments {
+            let _ = idx.add(.File, p.team_id, p.channel_id, p.id, att.name, "Attachment in ${p.subject}", "${att.content_type} $team_label $chan_label")
+        }
+    }
+    for u in users {
+        let _ = idx.add(.User, "", "", "", "@${u.display_name}", u.title, "${u.mail} ${u.presence.label()}")
+    }
+    for f in file_names {
+        let _ = idx.add(.File, "", "", "", f.0, "P2P Shared File · ${f.1}", f.0)
+    }
+}
+
+priv fn filter_matches(filter: SearchFilter, kind: EntityKind) -> bool {
+    match filter {
+        .All => true
+        .Teams => kind == .Team
+        .Channels => kind == .Channel
+        .Posts => kind == .Post || kind == .Reply
+        .Users => kind == .User
+        .Files => kind == .File
+    }
+}
+
+/// Fast radix-trie prefix lookup returning matching document IDs in O(k + hits).
+pub fn SearchIndex.prefix_lookup(idx: SearchIndex, prefix: str, limit: u64) -> Vec<u64> {
+    let lower = std.text.ascii_lower_str(prefix.trim())
+    if lower.is_empty() { return [] }
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new<u64>()
+    let lower_bytes = std.bytes.of_str(lower)
+    idx.prefix_trie.for_each_prefix(lower_bytes.view_of(), { _k, ids =>
+        for id in ids {
+            if limit > 0u64 && out.len() >= limit { return }
+            if seen.insert(id) {
+                out.push(id)
+            }
+        }
+    })
+    out
+}
+
+/// Intersects sorted ascending `Vec<u64>` posting lists in O(len(a) + len(b)).
+priv fn intersect_sorted(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(a[i])
+            i += 1
+            j += 1
+        } else if a[i] < b[j] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+/// Narrows candidates using the inverted trigram index when the query uses exact substring mode (`'term`).
+priv fn trigram_candidates_for_exact(idx: SearchIndex, exact_lower: str) -> Option<Vec<u64>> {
+    if exact_lower.len() < 3 { return .None }
+    let limit = exact_lower.len() - 2
+    let current: Option<Vec<u64>> = .None
+    for i in 0..limit {
+        let a = exact_lower.byte(i)
+        let b = exact_lower.byte(i + 1)
+        let c = exact_lower.byte(i + 2)
+        if a >= 0x80u8 || b >= 0x80u8 || c >= 0x80u8 || a == ' ' || b == ' ' || c == ' ' {
+            continue
+        }
+        let tri = pack_trigram(a, b, c)
+        let .Some(posting) = idx.trigrams.lookup(tri) else {
+            // Trigram absent from entire corpus -> exact substring cannot exist anywhere!
+            return .Some([])
+        }
+        current = match current {
+            .None => .Some(move posting)
+            .Some(prev) => .Some(intersect_sorted(prev, posting))
+        }
+        if current is .Some(ref_v) && ref_v.is_empty() {
+            return .Some([])
+        }
+    }
+    current
+}
+
+/// Parses an effective `(filter, effective_query, is_exact_substring)` from user input.
+/// Supports shorthand prefixes: `#` -> Channels, `@` -> Users, `'term` -> Exact substring.
+priv fn parse_search_query(raw: str, explicit: SearchFilter) -> (SearchFilter, str, bool) {
+    let q = raw.trim()
+    let filter = explicit
+    if filter == .All && q.starts_with("#") && q.len() > 1 {
+        filter = .Channels
+        q = q[1..q.len()].trim()
+    } else if filter == .All && q.starts_with("@") && q.len() > 1 {
+        filter = .Users
+        q = q[1..q.len()].trim()
+    }
+    let exact = false
+    if q.starts_with("'") && q.len() > 1 {
+        exact = true
+        q = q[1..q.len()].trim()
+    }
+    (filter, q.clone(), exact)
+}
+
+/// Queries the universal fuzzy search index across all indexed items.
+/// Empty query returns top workspace items ordered by entity boost.
+/// Multi-term queries require every whitespace-separated term to match (additive scoring).
+pub fn SearchIndex.query(
+    mut idx: SearchIndex,
+    raw_query: str,
+    explicit_filter: SearchFilter,
+    limit: u64,
+) -> Vec<SearchHit> {
+    let (filter, q, is_exact) = parse_search_query(raw_query, explicit_filter)
+    let stats = SearchStats { total_docs: idx.docs.len() }
+    let max_hits = if limit == 0u64 { 50u64 } else { limit }
+
+    if q.is_empty() {
+        let defaults: Vec<SearchHit> = []
+        for doc in idx.docs {
+            if !filter_matches(filter, doc.kind) { continue }
+            defaults.push(SearchHit {
+                doc_id: doc.doc_id
+                kind: doc.kind
+                team_id: doc.team_id.clone()
+                channel_id: doc.channel_id.clone()
+                post_id: doc.post_id.clone()
+                title: doc.title.clone()
+                subtitle: doc.subtitle.clone()
+                score: doc.kind.boost()
+                title_positions: []
+            })
+            if defaults.len() >= max_hits { break }
+        }
+        stats.hits_returned = defaults.len()
+        idx.last_stats = stats
+        return defaults
+    }
+
+    // Split whitespace terms and separate positive vs negated (`!term`) terms
+    let pos_terms: Vec<str> = []
+    let neg_terms: Vec<str> = []
+    let raw_parts = q.split(" ")
+    for part in move raw_parts {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        if t.starts_with("!") && t.len() > 1 {
+            neg_terms.push(std.text.ascii_lower_str(t[1..t.len()].clone()))
+        } else {
+            pos_terms.push(t.clone())
+        }
+    }
+
+    // Compute combined ASCII bitmask of all positive terms (excluding non-ASCII safe fallback)
+    let query_mask: u64 = 0u64
+    let mask_safe = true
+    for term in pos_terms {
+        let m = compute_char_mask(term)
+        if (m & (1u64 << 63u64)) != 0u64 {
+            mask_safe = false
+        } else {
+            query_mask = query_mask | m
+        }
+    }
+
+    // Optional trigram candidate narrowing for exact substring searches (`'term`)
+    let narrowed: Option<Vec<u64>> = if is_exact && pos_terms.len() == 1 {
+        trigram_candidates_for_exact(idx, std.text.ascii_lower_str(pos_terms[0]))
+    } else {
+        .None
+    }
+
+    let candidate_ids: Vec<u64> = match narrowed {
+        .Some(ids) => {
+            stats.trigram_candidates = ids.len()
+            move ids
+        }
+        .None => {
+            let all_ids: Vec<u64> = Vec.with_capacity<u64>(idx.docs.len())
+            for i in 0..idx.docs.len() { all_ids.push(i) }
+            move all_ids
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let hits: Vec<SearchHit> = []
+
+    for doc_id in candidate_ids {
+        let doc = idx.docs[doc_id]
+        if !filter_matches(filter, doc.kind) { continue }
+
+        // Tier 1: O(1) 64-bit character bitmask prefilter
+        if mask_safe && (doc.char_mask & query_mask) != query_mask {
+            stats.bitmask_rejected += 1
+            continue
+        }
+
+        // Check negated terms first
+        let excluded = for neg in neg_terms {
+            if doc.lower_haystack.contains(neg) { break true }
+        } else { false }
+        if excluded { continue }
+
+        stats.dp_scored += 1
+        let total_score: i64 = doc.kind.boost()
+        let all_matched = true
+
+        for term in pos_terms {
+            if is_exact {
+                let term_lower = std.text.ascii_lower_str(term)
+                if !doc.lower_haystack.contains(term_lower) {
+                    all_matched = false
+                    break
+                }
+                total_score += 100i64 + (term.len() * 4u64).to_i64()
+            } else {
+                match matcher.score_only(term, doc.haystack) {
+                    .Some(sc) => {
+                        total_score += sc
+                    }
+                    .None => {
+                        all_matched = false
+                        break
+                    }
+                }
+            }
+        }
+        if !all_matched { continue }
+
+        // Compute highlight positions on `title` using first positive term + prefix boost
+        let title_positions: Vec<u64> = []
+        if !pos_terms.is_empty() {
+            let first = pos_terms[0]
+            let first_lower = std.text.ascii_lower_str(first)
+            let title_lower = std.text.ascii_lower_str(doc.title)
+            if title_lower.starts_with(first_lower) {
+                total_score += 40i64
+            }
+            if matcher.match_indices(first, doc.title) is .Some(m) {
+                total_score += 25i64
+                title_positions = move m.positions
+            }
+        }
+
+        hits.push(SearchHit {
+            doc_id: doc.doc_id
+            kind: doc.kind
+            team_id: doc.team_id.clone()
+            channel_id: doc.channel_id.clone()
+            post_id: doc.post_id.clone()
+            title: doc.title.clone()
+            subtitle: doc.subtitle.clone()
+            score: total_score
+            title_positions: move title_positions
+        })
+    }
+
+    // Sort descending by score, tie-break by shorter title, then doc_id ascending
+    hits.sort_by({ a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.title.len() != b.title.len() {
+            a.title.len().cmp(b.title.len())
+        } else {
+            a.doc_id.cmp(b.doc_id)
+        }
+    })
+
+    if hits.len() > max_hits {
+        hits.truncate(max_hits)
+    }
+    stats.hits_returned = hits.len()
+    idx.last_stats = stats
+    hits
+}
