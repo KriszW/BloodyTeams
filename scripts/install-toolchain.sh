@@ -95,7 +95,8 @@ if [ "$ARCH" = "windows-x86_64" ]; then
   if command -v unzip >/dev/null 2>&1; then
     unzip -qo "$ARCHIVE_PATH" -d "$STAGE/current"
   else
-    tar -xf "$ARCHIVE_PATH" -C "$STAGE/current"
+    # Git Bash's own tar can't read zip files and takes "D:" for a host name. Windows' tar does neither.
+    "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe" -xf "$(cygpath -w "$ARCHIVE_PATH")" -C "$(cygpath -w "$STAGE/current")"
   fi
   [ -f "$STAGE/current/bin/blood.exe" ] || { echo "Expected bin/blood.exe in $ARCHIVE" >&2; exit 1; }
 else
